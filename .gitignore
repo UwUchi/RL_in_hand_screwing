@@ -1,0 +1,4 @@
+Ref/
+*.step
+runs/
+__pycache__/

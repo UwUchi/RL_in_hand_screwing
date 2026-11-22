@@ -1,0 +1,149 @@
+"""Replay a PPO policy saved under runs/ in the screw scene."""
+
+import argparse
+import time
+from pathlib import Path
+
+from stable_baselines3 import PPO
+
+from src.screw import ACTION_MODES, ScrewEnv
+
+
+# ScrewEnv.step() advances ten physics steps per control step.
+PHYSICS_STEPS_PER_CONTROL = 10
+
+
+def infer_action_mode(run):
+    """Match the README: *_position runs use position, everything else torque."""
+    return "position" if run.name.endswith("_position") else "torque"
+
+
+def focus_camera(viewer, env):
+    """Point the free camera at the nut instead of the whole cell."""
+    viewer.cam.lookat[:] = env.data.xpos[env.nut_body]
+    viewer.cam.distance = 0.6
+    viewer.cam.azimuth = 135.0
+    viewer.cam.elevation = -20.0
+
+
+def play_episode(index, env, agent, obs, viewer):
+    control_dt = env.model.opt.timestep * PHYSICS_STEPS_PER_CONTROL
+    next_frame = time.perf_counter()
+    total_reward = 0.0
+    steps = 0
+    info = {}
+    truncated = False
+    if viewer is not None:
+        viewer.sync()
+    while viewer is None or viewer.is_running():
+        action, _ = agent.predict(obs, deterministic=True)
+        obs, reward, terminated, truncated, info = env.step(action)
+        total_reward += reward
+        steps += 1
+        if viewer is not None:
+            viewer.sync()
+            # Keep the replay at 100 Hz without accumulating drift.
+            next_frame += control_dt
+            delay = next_frame - time.perf_counter()
+            if delay > 0.0:
+                time.sleep(delay)
+            else:
+                next_frame = time.perf_counter()
+        if terminated or truncated:
+            break
+    if not steps:
+        print(f"Episode {index}: viewer closed before the first step.")
+        return None
+    if info["is_success"]:
+        reason = "success"
+    elif info["simulation_anomaly"]:
+        reason = "simulation anomaly"
+    elif truncated:
+        reason = "truncated"
+    else:
+        reason = "terminated"
+    print(
+        f"Episode {index}: steps={steps}, reward={total_reward:+.3f}, end={reason}, "
+        f"turn={info['turn_rad']:+.4f} rad, travel={1e3 * info['travel_m']:+.4f} mm, "
+        f"residual={1e3 * info['max_coupling_residual_m']:.4f} mm"
+    )
+    return {"success": bool(info["is_success"]), "anomaly": bool(info["simulation_anomaly"])}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", type=Path, required=True,
+                        help="Run directory, for example runs/screw_position.")
+    parser.add_argument("--action-mode", choices=ACTION_MODES,
+                        help="Defaults to the mode implied by the run directory name.")
+    parser.add_argument("--episodes", type=int, default=1,
+                        help="Number of episodes to replay.")
+    parser.add_argument("--no-viewer", action="store_true",
+                        help="Run without the interactive MuJoCo viewer.")
+    args = parser.parse_args()
+    if args.episodes < 1:
+        parser.error("--episodes must be positive")
+
+    run = args.run
+    if not run.is_dir():
+        parser.error(f"Run directory does not exist: {run}")
+    model_path = run / "ppo_screw"
+    if not model_path.with_suffix(".zip").is_file():
+        parser.error(f"PPO model not found: {model_path.with_suffix('.zip')}")
+
+    inferred = infer_action_mode(run)
+    mode = args.action_mode or inferred
+    if args.action_mode and args.action_mode != inferred:
+        # Both modes share the same observation/action shapes, so the mode cannot be
+        # checked against the model; only the run name and this override carry it.
+        print(f"Using action mode {mode!r}, but {run.name} implies {inferred!r}.")
+    env = ScrewEnv(mode)
+    agent = PPO.load(str(model_path), device="cpu")
+    if agent.observation_space.shape != env.observation_space.shape:
+        raise SystemExit(
+            f"Model observation shape {agent.observation_space.shape} does not match "
+            f"the {mode!r} environment shape {env.observation_space.shape}."
+        )
+    print(f"Loaded {model_path.with_suffix('.zip')} ({agent.num_timesteps} timesteps); "
+          f"action mode: {mode}.")
+
+    results = []
+    if args.no_viewer:
+        for episode in range(1, args.episodes + 1):
+            obs, _ = env.reset()
+            summary = play_episode(episode, env, agent, obs, None)
+            if summary is not None:
+                results.append(summary)
+    else:
+        try:
+            import mujoco.viewer
+        except ImportError as error:
+            raise SystemExit(
+                f"MuJoCo viewer is unavailable ({error}); rerun with --no-viewer."
+            ) from None
+        obs, _ = env.reset()
+        try:
+            session = mujoco.viewer.launch_passive(env.model, env.data)
+        except Exception as error:
+            raise SystemExit(
+                f"Could not open the MuJoCo viewer ({error}); rerun with --no-viewer."
+            ) from None
+        with session as viewer:
+            focus_camera(viewer, env)
+            for episode in range(1, args.episodes + 1):
+                if episode > 1:
+                    obs, _ = env.reset()
+                summary = play_episode(episode, env, agent, obs, viewer)
+                if summary is not None:
+                    results.append(summary)
+                if not viewer.is_running():
+                    break
+
+    successes = sum(result["success"] for result in results)
+    anomalies = sum(result["anomaly"] for result in results)
+    print(f"Replayed {len(results)} episode(s): {successes} success, "
+          f"{anomalies} simulation anomaly.")
+
+
+if __name__ == "__main__":
+    main()

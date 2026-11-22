@@ -1,0 +1,71 @@
+<mujoco model="rizon4s_allegro_v5_3f cap twist scene">
+  <!-- Flexiv Rizon 4S + Wonik Allegro Hand V5 3F（三指 9 DOF）：拧瓶盖场景 -->
+  <include file="robot.xml"/>
+
+  <statistic center="0.45 -0.18 0.85" extent="1.0"/>
+
+  <visual>
+    <headlight diffuse="0.55 0.55 0.55" ambient="0.3 0.3 0.32" specular="0.1 0.1 0.1"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="-125" elevation="-22" offwidth="1600" offheight="1200"/>
+    <quality shadowsize="8192" offsamples="8"/>
+    <map znear="0.01" zfar="45"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.32 0.5 0.68" rgb2="0.02 0.03 0.05"
+             width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge"
+             rgb1="0.24 0.29 0.33" rgb2="0.11 0.14 0.17"
+             markrgb="0.75 0.75 0.75" width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true"
+              texrepeat="6 6" reflectance="0.15"/>
+    <material name="wood" rgba="0.52 0.42 0.33 1" specular="0.1" shininess="0.2"/>
+    <material name="bottle" rgba="0.12 0.42 0.72 1" specular="0.4" shininess="0.6"/>
+    <material name="capmat" rgba="0.85 0.16 0.16 1" specular="0.3" shininess="0.5"/>
+  </asset>
+
+  <worldbody>
+    <light name="key" pos="1.4 -1.3 2.6" dir="-0.45 0.45 -1" diffuse="0.6 0.6 0.6"
+           specular="0.25 0.25 0.25" castshadow="true"/>
+    <light name="fill" pos="-1.7 1.4 1.9" dir="0.55 -0.45 -1" diffuse="0.28 0.28 0.3"
+           specular="0 0 0"/>
+    <light pos="0.4 -0.2 2.2" dir="0 0 -1" diffuse="0.2 0.2 0.2"/>
+
+    <geom name="floor" type="plane" size="0 0 0.05" material="groundplane"
+          friction="1 0.005 0.0001"/>
+
+    <!-- 工作台：顶面 z = 0.45 -->
+    <body name="table" pos="0.45 -0.2 0">
+      <geom name="table_top" type="box" pos="0 0 0.44" size="0.19 0.19 0.01"
+            material="wood" friction="0.9 0.05 0.001"/>
+      <geom name="table_col" type="box" pos="0 0 0.22" size="0.06 0.06 0.22"
+            material="wood"/>
+      <geom name="table_base" type="box" pos="0 0 0.015" size="0.16 0.16 0.015"
+            material="wood"/>
+    </body>
+
+    <!-- 瓶子：瓶身固定，瓶盖可绕 z 轴旋转（模拟螺纹） -->
+    <body name="bottle" pos="0.45 -0.2 0.45">
+      <geom name="bottle_body" type="cylinder" pos="0 0 0.06" size="0.019 0.06"
+            material="bottle" friction="0.8 0.02 0.001"/>
+
+      <body name="cap" pos="0 0 0.150">
+        <joint name="cap_joint" type="hinge" axis="0 0 1" range="-6.28 6.28"
+               damping="0.05" armature="0.0002" frictionloss="0.002"/>
+        <inertial pos="0 0 0" mass="0.045" diaginertia="1.5e-5 1.5e-5 2.5e-5"/>
+        <geom name="cap_geom" type="cylinder" size="0.020 0.030" pos="0 0 0"
+              material="capmat" friction="5.0 0.05 0.001" condim="4"
+              solref="0.004 1" solimp="0.9 0.95 0.001"/>
+        <!-- 侧面标记块：便于肉眼看出瓶盖转了多少 -->
+        <geom name="cap_mark" type="box" pos="0.020 0 0.010" size="0.004 0.009 0.008"
+              rgba="1 0.95 0.2 1" friction="5.0 0.05 0.001" condim="4"
+              solref="0.004 1" solimp="0.9 0.95 0.001"/>
+        <site name="cap_site" pos="0 0 0.035" size="0.004" rgba="0 1 0 0.6"/>
+      </body>
+    </body>
+
+    <camera name="cap_cam" pos="0.9 -0.6 0.82" mode="targetbody" target="cap"/>
+    <camera name="side_cam" pos="1.1 -0.2 0.82" mode="targetbody" target="cap"/>
+  </worldbody>
+</mujoco>

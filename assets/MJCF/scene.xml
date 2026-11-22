@@ -1,0 +1,39 @@
+<mujoco model="rizon4s_allegro_v5_3f scene">
+  <!-- Flexiv Rizon 4S + Wonik Allegro Hand V5 3F（三指 9 DOF）演示场景 -->
+  <include file="robot.xml"/>
+
+  <statistic center="0.25 0 0.95" extent="1.15"/>
+
+  <visual>
+    <headlight diffuse="0.55 0.55 0.55" ambient="0.3 0.3 0.32" specular="0.1 0.1 0.1"/>
+    <rgba haze="0.15 0.25 0.35 1"/>
+    <global azimuth="-130" elevation="-15" offwidth="1600" offheight="1200"/>
+    <quality shadowsize="8192" offsamples="8"/>
+    <map znear="0.01" zfar="45"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.32 0.5 0.68" rgb2="0.02 0.03 0.05"
+             width="512" height="3072"/>
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge"
+             rgb1="0.24 0.29 0.33" rgb2="0.11 0.14 0.17"
+             markrgb="0.75 0.75 0.75" width="300" height="300"/>
+    <material name="groundplane" texture="groundplane" texuniform="true"
+              texrepeat="6 6" reflectance="0.15"/>
+  </asset>
+
+  <worldbody>
+    <light name="key" pos="1.4 -1.3 2.6" dir="-0.45 0.45 -1" diffuse="0.6 0.6 0.6"
+           specular="0.25 0.25 0.25" castshadow="true"/>
+    <light name="fill" pos="-1.7 1.4 1.9" dir="0.55 -0.45 -1" diffuse="0.28 0.28 0.3"
+           specular="0 0 0"/>
+    <light pos="0 0 3.2" dir="0 0 -1" directional="true" diffuse="0.25 0.25 0.25"/>
+
+    <geom name="floor" type="plane" size="0 0 0.05" material="groundplane"
+          friction="1 0.005 0.0001"/>
+
+    <camera name="overview" pos="1.6 -1.55 1.5" mode="targetbody" target="hand_palm"/>
+    <camera name="hand_cam" pos="0.85 -0.62 1.42" mode="targetbody" target="hand_palm"/>
+    <camera name="front_cam" pos="1.9 -0.1 1.05" mode="targetbody" target="hand_palm"/>
+  </worldbody>
+</mujoco>
