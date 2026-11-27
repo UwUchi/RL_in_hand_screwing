@@ -1,6 +1,8 @@
-"""MuJoCo environment and PPO entry point for one clockwise turn."""
+"""MuJoCo environment and PPO entry point for clockwise screw rotation."""
 
 import argparse
+import csv
+from collections import deque
 from pathlib import Path
 
 import gymnasium as gym
@@ -11,20 +13,32 @@ import numpy as np
 SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.xml"
 RESIDUAL_LIMIT = 1e-4  # m
 TURN = 2.0 * np.pi
+FULL_TURN_DEG = 360.0
+CURRICULUM_GOALS = (10, 30, 60, 120, 360)
+CURRICULUM_MIN_STEPS = 5120
+CURRICULUM_WINDOW = 20
+CURRICULUM_MIN_SUCCESSES = 16
 POSITION_INCREMENT = 0.05  # rad per control step
 POSITION_KP = 4.0
 POSITION_KD = 0.10
-ACTION_MODES = ("position", "torque")
+ACTION_MODES = ("position", "torque") # the available action modes
+OBSERVATION_MODES = ("base", "relative") # the available observation modes
+TIP_POSITION_SCALE = 0.05  # m
+TIP_FORCE_SCALE = 3.0  # N
 
 
 class ScrewEnv(gym.Env):
     """Hold the arm at the pregrasp pose and control nine finger joints."""
 
-    def __init__(self, action_mode="position"):
+    def __init__(self, action_mode="position", observation_mode="base", goal_deg=FULL_TURN_DEG):
         super().__init__()
         if action_mode not in ACTION_MODES:
             raise ValueError(f"Unknown action mode: {action_mode}")
+        if observation_mode not in OBSERVATION_MODES:
+            raise ValueError(f"Unknown observation mode: {observation_mode}")
         self.action_mode = action_mode
+        self.observation_mode = observation_mode
+        self.set_goal_degrees(goal_deg)
         self.model = mujoco.MjModel.from_xml_path(str(SCENE))
         self.data = mujoco.MjData(self.model)
         model = self.model
@@ -51,11 +65,19 @@ class ScrewEnv(gym.Env):
         self.torque_limit = self.finger_torque_limits[1]
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(9,), dtype=np.float32)
         size = model.nq + model.nv + len(self.tips) + len(self.fingers)
+        if self.observation_mode == "relative":
+            size += 4 * len(self.tips) + 2
         self.observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(size,), dtype=np.float32)
         self.tip_jacobian = np.zeros((3, model.nv))
 
     def residual(self):
         return float(self.data.qpos[self.slide] - self.pitch_coefficient * self.data.qpos[self.hinge])
+
+    def set_goal_degrees(self, goal_deg):
+        """Set the target for the next reset."""
+        if not 0.0 < goal_deg <= FULL_TURN_DEG:
+            raise ValueError("The goal angle must be greater than 0 and at most 360 degrees.")
+        self.next_goal_deg = float(goal_deg)
 
     def tip_contacts(self):
         contacting = set()
@@ -87,14 +109,51 @@ class ScrewEnv(gym.Env):
             torque += self.tip_jacobian[:, self.finger_dofs].T @ force
         data.ctrl[self.fingers] = np.clip(torque, -self.torque_limit, self.torque_limit)
 
+    def tip_normal_forces(self):
+        forces = dict.fromkeys(self.tips, 0.0)
+        wrench = np.zeros(6)
+        for index, contact in enumerate(self.data.contact[:self.data.ncon]):
+            if contact.efc_address < 0:
+                continue
+            if contact.geom1 == self.nut:
+                tip = contact.geom2
+            elif contact.geom2 == self.nut:
+                tip = contact.geom1
+            else:
+                continue
+            if tip in forces:
+                mujoco.mj_contactForce(self.model, self.data, index, wrench)
+                forces[tip] += wrench[0]
+        return np.array([forces[tip] for tip in self.tips])
+
     def observation(self):
-        return np.concatenate((
+        data = self.data
+        features = [
             self.data.qpos, self.data.qvel, self.tip_contacts(),
             self.data.ctrl[self.fingers] / self.torque_limit,
-        )).astype(np.float32)
+        ]
+        if self.observation_mode == "relative":
+            nut_rotation = data.xmat[self.nut_body].reshape(3, 3)
+            tip_offsets = data.geom_xpos[self.tips] - data.xpos[self.nut_body]
+            # Row vectors multiply the local-to-world rotation to enter the nut frame.
+            local_tips = tip_offsets @ nut_rotation
+            turn = self.start_angle - data.qpos[self.hinge]
+            travel = self.start_slide - data.qpos[self.slide]
+            features.extend((
+                local_tips.ravel() / TIP_POSITION_SCALE,
+                self.tip_normal_forces() / TIP_FORCE_SCALE,
+                [
+                    (self.goal_rad - turn) / self.goal_rad,
+                    (self.expected_travel - travel) / self.expected_travel,
+                ],
+            ))
+        return np.concatenate(features).astype(np.float32)
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
+        self.goal_deg = self.next_goal_deg
+        self.goal_rad = np.deg2rad(self.goal_deg)
+        self.expected_travel = self.pitch_coefficient * self.goal_rad
         model, data = self.model, self.data
         # Keyframe reset preserves externally applied forces from the previous run.
         mujoco.mj_resetData(model, data)
@@ -160,8 +219,11 @@ class ScrewEnv(gym.Env):
         self.steps += 1
         turn = self.start_angle - data.qpos[self.hinge]
         travel = self.start_slide - data.qpos[self.slide]
-        expected_travel = self.pitch_coefficient * TURN
-        success = not invalid and turn >= TURN and abs(travel - expected_travel) <= RESIDUAL_LIMIT
+        success = (
+            not invalid
+            and turn >= self.goal_rad
+            and abs(travel - self.expected_travel) <= RESIDUAL_LIMIT
+        )
         reward = -1.0 if invalid else (previous_angle - data.qpos[self.hinge]) / TURN
         if success:
             reward += 1.0
@@ -177,12 +239,63 @@ class ScrewEnv(gym.Env):
         return self.observation(), float(reward), terminated, truncated, info
 
 
+class ScrewCurriculum(gym.Wrapper):
+    """Promote the target after a qualifying window of completed episodes."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        self.stage_index = 0
+        self.env.set_goal_degrees(CURRICULUM_GOALS[self.stage_index])
+        self.recent_successes = deque(maxlen=CURRICULUM_WINDOW)
+        self.stage_stats = {
+            goal: {"goal_deg": goal, "steps": 0, "episodes": 0, "successes": 0,
+                   "anomalies": 0, "mastered": False}
+            for goal in CURRICULUM_GOALS
+        }
+
+    def step(self, action):
+        observation, reward, terminated, truncated, info = self.env.step(action)
+        goal = self.env.goal_deg
+        info["goal_deg"] = goal
+        stage = self.stage_stats[goal]
+        stage["steps"] += 1
+        if terminated or truncated:
+            success = info["is_success"]
+            stage["episodes"] += 1
+            stage["successes"] += success
+            stage["anomalies"] += info["simulation_anomaly"]
+            self.recent_successes.append(success)
+            if (
+                not stage["mastered"]
+                and stage["steps"] >= CURRICULUM_MIN_STEPS
+                and len(self.recent_successes) == CURRICULUM_WINDOW
+                and sum(self.recent_successes) >= CURRICULUM_MIN_SUCCESSES
+            ):
+                stage["mastered"] = True
+                print(f"Mastered {goal:g} degrees after {stage['steps']} stage steps.", flush=True)
+                if self.stage_index + 1 < len(CURRICULUM_GOALS):
+                    self.stage_index += 1
+                    self.env.set_goal_degrees(CURRICULUM_GOALS[self.stage_index])
+                    self.recent_successes.clear()
+        return observation, reward, terminated, truncated, info
+
+    def save_stage_stats(self, path):
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=tuple(self.stage_stats[CURRICULUM_GOALS[0]]))
+            writer.writeheader()
+            writer.writerows(self.stage_stats.values())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=200_000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--action-mode", choices=ACTION_MODES, default="position")
-    parser.add_argument("--output", type=Path, help="Defaults to runs/screw_<action-mode>.")
+    parser.add_argument("--observation-mode", choices=OBSERVATION_MODES, default="base")
+    parser.add_argument("--curriculum", action="store_true",
+                        help="Train progressively from 10 degrees to a full turn.")
+    parser.add_argument("--output", type=Path,
+                        help="Defaults to runs/screw_<action-mode> with _relative and _curriculum as applicable.")
     args = parser.parse_args()
     if args.steps <= 0:
         parser.error("--steps must be positive")
@@ -193,10 +306,18 @@ def main():
     from src.validate_screw import validate
 
     validate()
-    output = args.output if args.output is not None else Path("runs") / f"screw_{args.action_mode}"
+    suffix = "_relative" if args.observation_mode == "relative" else ""
+    if args.curriculum:
+        suffix += "_curriculum"
+    output = args.output if args.output is not None else Path("runs") / f"screw_{args.action_mode}{suffix}"
     output.mkdir(parents=True, exist_ok=True)
     metrics = ("is_success", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
-    env = Monitor(ScrewEnv(args.action_mode), str(output / "episodes"), info_keywords=metrics)
+    screw = ScrewEnv(args.action_mode, args.observation_mode)
+    curriculum = ScrewCurriculum(screw) if args.curriculum else None
+    if curriculum is not None:
+        metrics += ("goal_deg",)
+    env = Monitor(curriculum if curriculum is not None else screw,
+                  str(output / "episodes"), info_keywords=metrics)
     agent = PPO(
         "MlpPolicy", env, seed=args.seed, device="cpu", n_steps=256, batch_size=64,
         policy_kwargs={"log_std_init": -2.0}, verbose=1,
@@ -204,6 +325,8 @@ def main():
     try:
         agent.learn(total_timesteps=args.steps, log_interval=4)
         agent.save(output / "ppo_screw")
+        if curriculum is not None:
+            curriculum.save_stage_stats(output / "curriculum_stages.csv")
     finally:
         env.close()
 

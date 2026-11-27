@@ -6,16 +6,19 @@ from pathlib import Path
 
 from stable_baselines3 import PPO
 
-from src.screw import ACTION_MODES, ScrewEnv
+from src.screw import ACTION_MODES, FULL_TURN_DEG, OBSERVATION_MODES, ScrewEnv
 
 
 # ScrewEnv.step() advances ten physics steps per control step.
 PHYSICS_STEPS_PER_CONTROL = 10
+CONTACT_CONFIRMATION_STEPS = 3
+CONTACT_FOLLOWUP_STEPS = 10
 
 
 def infer_action_mode(run):
-    """Match the README: *_position runs use position, everything else torque."""
-    return "position" if run.name.endswith("_position") else "torque"
+    """Recognize standard position directories, including experiment suffixes."""
+    name = run.name
+    return "position" if name.endswith("_position") or name.startswith("screw_position_") else "torque"
 
 
 def focus_camera(viewer, env):
@@ -26,13 +29,42 @@ def focus_camera(viewer, env):
     viewer.cam.elevation = -20.0
 
 
-def play_episode(index, env, agent, obs, viewer):
+def report_recontacts(trace, tip_count):
+    for tip in range(tip_count):
+        contact_streak = 0
+        absent_streak = 0
+        released = False
+        events = []
+        for step, (contacts, turn) in enumerate(trace):
+            if not contacts[tip]:
+                contact_streak = 0
+                absent_streak += 1
+                if absent_streak >= CONTACT_CONFIRMATION_STEPS:
+                    released = True
+                continue
+            absent_streak = 0
+            contact_streak += 1
+            if released and contact_streak == CONTACT_CONFIRMATION_STEPS:
+                end = min(step + CONTACT_FOLLOWUP_STEPS, len(trace) - 1)
+                if end > step:
+                    delta = trace[end][1] - turn
+                    events.append(f"step {step}: {delta:+.4f} rad over {end - step} steps")
+                else:
+                    events.append(f"step {step}: no follow-up steps")
+                released = False
+        print(f"  Tip {tip + 1}: {len(events)} recontact(s)")
+        for event in events:
+            print(f"    {event}")
+
+
+def play_episode(index, env, agent, obs, viewer, trace_contacts=False):
     control_dt = env.model.opt.timestep * PHYSICS_STEPS_PER_CONTROL
     next_frame = time.perf_counter()
     total_reward = 0.0
     steps = 0
     info = {}
     truncated = False
+    contact_trace = [(env.tip_contacts(), 0.0)] if trace_contacts else None
     if viewer is not None:
         viewer.sync()
     while viewer is None or viewer.is_running():
@@ -40,6 +72,8 @@ def play_episode(index, env, agent, obs, viewer):
         obs, reward, terminated, truncated, info = env.step(action)
         total_reward += reward
         steps += 1
+        if contact_trace is not None:
+            contact_trace.append((env.tip_contacts(), info["turn_rad"]))
         if viewer is not None:
             viewer.sync()
             # Keep the replay at 100 Hz without accumulating drift.
@@ -67,6 +101,8 @@ def play_episode(index, env, agent, obs, viewer):
         f"turn={info['turn_rad']:+.4f} rad, travel={1e3 * info['travel_m']:+.4f} mm, "
         f"residual={1e3 * info['max_coupling_residual_m']:.4f} mm"
     )
+    if contact_trace is not None:
+        report_recontacts(contact_trace, len(env.tips))
     return {"success": bool(info["is_success"]), "anomaly": bool(info["simulation_anomaly"])}
 
 
@@ -76,13 +112,21 @@ def main():
                         help="Run directory, for example runs/screw_position.")
     parser.add_argument("--action-mode", choices=ACTION_MODES,
                         help="Defaults to the mode implied by the run directory name.")
+    parser.add_argument("--observation-mode", choices=OBSERVATION_MODES,
+                        help="Defaults to relative for run names containing _relative, otherwise base.")
+    parser.add_argument("--goal-deg", type=float, default=FULL_TURN_DEG,
+                        help="Clockwise target angle in degrees (default: 360).")
     parser.add_argument("--episodes", type=int, default=1,
                         help="Number of episodes to replay.")
     parser.add_argument("--no-viewer", action="store_true",
                         help="Run without the interactive MuJoCo viewer.")
+    parser.add_argument("--trace-contacts", action="store_true",
+                        help="Report each confirmed fingertip recontact and the subsequent turn.")
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be positive")
+    if not 0.0 < args.goal_deg <= FULL_TURN_DEG:
+        parser.error("--goal-deg must be greater than 0 and at most 360.")
 
     run = args.run
     if not run.is_dir():
@@ -97,21 +141,23 @@ def main():
         # Both modes share the same observation/action shapes, so the mode cannot be
         # checked against the model; only the run name and this override carry it.
         print(f"Using action mode {mode!r}, but {run.name} implies {inferred!r}.")
-    env = ScrewEnv(mode)
+    observation_mode = args.observation_mode or ("relative" if "relative" in run.name.split("_") else "base")
+    env = ScrewEnv(mode, observation_mode, goal_deg=args.goal_deg)
     agent = PPO.load(str(model_path), device="cpu")
     if agent.observation_space.shape != env.observation_space.shape:
         raise SystemExit(
             f"Model observation shape {agent.observation_space.shape} does not match "
-            f"the {mode!r} environment shape {env.observation_space.shape}."
+            f"the {observation_mode!r} environment shape {env.observation_space.shape}. "
+            "Set --observation-mode to match training."
         )
     print(f"Loaded {model_path.with_suffix('.zip')} ({agent.num_timesteps} timesteps); "
-          f"action mode: {mode}.")
+          f"action mode: {mode}, observation mode: {observation_mode}, goal: {args.goal_deg:g} degrees.")
 
     results = []
     if args.no_viewer:
         for episode in range(1, args.episodes + 1):
             obs, _ = env.reset()
-            summary = play_episode(episode, env, agent, obs, None)
+            summary = play_episode(episode, env, agent, obs, None, args.trace_contacts)
             if summary is not None:
                 results.append(summary)
     else:
@@ -133,7 +179,7 @@ def main():
             for episode in range(1, args.episodes + 1):
                 if episode > 1:
                     obs, _ = env.reset()
-                summary = play_episode(episode, env, agent, obs, viewer)
+                summary = play_episode(episode, env, agent, obs, viewer, args.trace_contacts)
                 if summary is not None:
                     results.append(summary)
                 if not viewer.is_running():
