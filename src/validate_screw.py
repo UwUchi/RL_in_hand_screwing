@@ -7,6 +7,7 @@ from src.screw import RESIDUAL_LIMIT, TURN, ScrewEnv
 
 
 def require(condition, message):
+    """Raise a RuntimeError if the condition is false."""
     if not condition:
         raise RuntimeError(message)
 

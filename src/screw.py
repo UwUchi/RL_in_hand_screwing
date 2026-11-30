@@ -16,12 +16,12 @@ RESIDUAL_LIMIT = 1e-4  # m
 TURN = 2.0 * np.pi
 FULL_TURN_DEG = 360.0
 ROTATION_SCALE = np.deg2rad(30.0)
-MIN_EPISODE_STEPS = 1300
+MIN_EPISODE_STEPS = 1500
 EPISODE_STEPS_REFERENCE_GOAL_DEG = 60.0
 CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 120, 360)
 CURRICULUM_MIN_STEPS = 5120
 CURRICULUM_WINDOW = 30
-CURRICULUM_MIN_SUCCESSES = 25
+CURRICULUM_MIN_SUCCESSES = 24
 POSITION_INCREMENT = 0.05  # rad per control step
 POSITION_KP = 4.0
 POSITION_KD = 0.10
@@ -272,9 +272,9 @@ class ScrewEnv(gym.Env):
 class ScrewCurriculum(gym.Wrapper):
     """Promote the target after a qualifying window of completed episodes."""
 
-    def __init__(self, env):
+    def __init__(self, env, start_goal_deg=CURRICULUM_GOALS[0]):
         super().__init__(env)
-        self.stage_index = 0
+        self.stage_index = CURRICULUM_GOALS.index(start_goal_deg)
         self.env.set_goal_degrees(CURRICULUM_GOALS[self.stage_index])
         self.recent_successes = deque(maxlen=CURRICULUM_WINDOW)
         self.stage_stats = {
@@ -327,6 +327,12 @@ def main():
     parser.add_argument("--reward-mode", choices=REWARD_MODES, default="base")
     parser.add_argument("--curriculum", action="store_true",
                         help="Train progressively from 10 degrees to a full turn.")
+    parser.add_argument("--curriculum-start-deg", type=int, choices=CURRICULUM_GOALS,
+                        help="Start the curriculum at this stage with a fresh success window.")
+    parser.add_argument("--resume", type=Path,
+                        help="Continue from a saved PPO .zip file. Requires a new --output directory.")
+    parser.add_argument("--checkpoint-every", type=int,
+                        help="Save an intermediate model after this many additional environment steps.")
     parser.add_argument("--output", type=Path,
                         help="Defaults to runs/screw_ with _ObsRelative, _RewRelational and _curriculum as applicable.")
     args = parser.parse_args()
@@ -334,8 +340,18 @@ def main():
         parser.error("--steps must be positive")
     if args.max_episode_steps is not None and args.max_episode_steps <= 0:
         parser.error("--max-episode-steps must be positive")
+    if args.curriculum_start_deg is not None and not args.curriculum:
+        parser.error("--curriculum-start-deg requires --curriculum")
+    if args.checkpoint_every is not None and args.checkpoint_every <= 0:
+        parser.error("--checkpoint-every must be positive")
+    if args.resume is not None:
+        if not args.resume.is_file():
+            parser.error(f"Checkpoint does not exist: {args.resume}")
+        if args.output is None or args.output.exists():
+            parser.error("--resume requires a new --output directory")
 
     from stable_baselines3 import PPO
+    from stable_baselines3.common.callbacks import CheckpointCallback
     from stable_baselines3.common.monitor import Monitor
 
     from src.validate_screw import validate
@@ -345,11 +361,12 @@ def main():
     if args.curriculum:
         filename_suffix += "_curriculum"
     output = args.output if args.output is not None else Path("runs") / f"screw_{filename_suffix}"
-    output.mkdir(parents=True, exist_ok=True)
+    output.mkdir(parents=True, exist_ok=args.resume is None)
     metrics = ("is_success", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
     screw = ScrewEnv(args.observation_mode,
                      max_episode_steps=args.max_episode_steps, reward_mode=args.reward_mode)
-    curriculum = ScrewCurriculum(screw) if args.curriculum else None
+    start_goal_deg = args.curriculum_start_deg or CURRICULUM_GOALS[0]
+    curriculum = ScrewCurriculum(screw, start_goal_deg) if args.curriculum else None
     if curriculum is not None:
         metrics += ("goal_deg",)
     if args.reward_mode == "relational":
@@ -357,34 +374,47 @@ def main():
     metrics += ("max_episode_steps", "truncated")
     env = Monitor(curriculum if curriculum is not None else screw,
                   str(output / "episodes"), info_keywords=metrics)
-    agent = PPO(
-        "MlpPolicy",
-        env,
-        seed=args.seed,
-        device="cpu",
-
-        # learning_rate=1e-4,
-        gamma=0.999,
-        gae_lambda=0.98,
-
-        n_steps=2048,
-        batch_size=128,
-        # n_epochs=10,
-
-        # ent_coef=0.001,
-        # target_kl=0.02,
-
-        policy_kwargs={
-            "log_std_init": -0.5,
-            # "net_arch": {
-            #     "pi": [128, 128],
-            #     "vf": [128, 128],
-            # },
-        },
-        verbose=1,
-    )
     try:
-        agent.learn(total_timesteps=args.steps, log_interval=4)
+        if args.resume is not None:
+            agent = PPO.load(args.resume, env=env, seed=args.seed, device="cpu")
+            print(f"Resuming from {args.resume} at {agent.num_timesteps} timesteps.", flush=True)
+        else:
+            agent = PPO(
+                "MlpPolicy",
+                env,
+                seed=args.seed,
+                device="cpu",
+
+                # learning_rate=1e-4,
+                gamma=0.999,
+                gae_lambda=0.98,
+
+                n_steps=2048,
+                batch_size=128,
+                # n_epochs=10,
+
+                # ent_coef=0.001,
+                # target_kl=0.02,
+
+                policy_kwargs={
+                    "log_std_init": -0.5,
+                    # "net_arch": {
+                    #     "pi": [128, 128],
+                    #     "vf": [128, 128],
+                    # },
+                },
+                verbose=1,
+            )
+        checkpoint = None
+        if args.checkpoint_every is not None:
+            checkpoint = CheckpointCallback(
+                save_freq=args.checkpoint_every,
+                save_path=str(output / "checkpoints"),
+                name_prefix="ppo_screw",
+                verbose=2,
+            )
+        agent.learn(total_timesteps=args.steps, callback=checkpoint,
+                    reset_num_timesteps=args.resume is None, log_interval=4)
         agent.save(output / "ppo_screw")
         if curriculum is not None:
             curriculum.save_stage_stats(output / "curriculum_stages.csv")
