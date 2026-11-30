@@ -3,6 +3,7 @@
 import argparse
 import csv
 from collections import deque
+from math import ceil
 from pathlib import Path
 
 import gymnasium as gym
@@ -14,15 +15,19 @@ SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.x
 RESIDUAL_LIMIT = 1e-4  # m
 TURN = 2.0 * np.pi
 FULL_TURN_DEG = 360.0
-CURRICULUM_GOALS = (10, 30, 60, 120, 360)
+ROTATION_SCALE = np.deg2rad(30.0)
+MIN_EPISODE_STEPS = 1300
+EPISODE_STEPS_REFERENCE_GOAL_DEG = 60.0
+CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 120, 360)
 CURRICULUM_MIN_STEPS = 5120
-CURRICULUM_WINDOW = 20
-CURRICULUM_MIN_SUCCESSES = 16
+CURRICULUM_WINDOW = 30
+CURRICULUM_MIN_SUCCESSES = 25
 POSITION_INCREMENT = 0.05  # rad per control step
 POSITION_KP = 4.0
 POSITION_KD = 0.10
 ACTION_MODES = ("position", "torque") # the available action modes
 OBSERVATION_MODES = ("base", "relative") # the available observation modes
+REWARD_MODES = ("base", "relational")
 TIP_POSITION_SCALE = 0.05  # m
 TIP_FORCE_SCALE = 3.0  # N
 
@@ -30,14 +35,21 @@ TIP_FORCE_SCALE = 3.0  # N
 class ScrewEnv(gym.Env):
     """Hold the arm at the pregrasp pose and control nine finger joints."""
 
-    def __init__(self, action_mode="position", observation_mode="base", goal_deg=FULL_TURN_DEG):
+    def __init__(self, action_mode="position", observation_mode="base", goal_deg=FULL_TURN_DEG,
+                 *, max_episode_steps=None, reward_mode="base"):
         super().__init__()
         if action_mode not in ACTION_MODES:
             raise ValueError(f"Unknown action mode: {action_mode}")
         if observation_mode not in OBSERVATION_MODES:
             raise ValueError(f"Unknown observation mode: {observation_mode}")
+        if reward_mode not in REWARD_MODES:
+            raise ValueError(f"Unknown reward mode: {reward_mode}")
+        if max_episode_steps is not None and max_episode_steps <= 0:
+            raise ValueError("The episode step limit must be positive.")
         self.action_mode = action_mode
         self.observation_mode = observation_mode
+        self.reward_mode = reward_mode
+        self._fixed_max_episode_steps = max_episode_steps
         self.set_goal_degrees(goal_deg)
         self.model = mujoco.MjModel.from_xml_path(str(SCENE))
         self.data = mujoco.MjData(self.model)
@@ -152,6 +164,11 @@ class ScrewEnv(gym.Env):
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
         self.goal_deg = self.next_goal_deg
+        self.max_episode_steps = self._fixed_max_episode_steps
+        if self.max_episode_steps is None:
+            self.max_episode_steps = ceil(
+                MIN_EPISODE_STEPS * max(1.0, self.goal_deg / EPISODE_STEPS_REFERENCE_GOAL_DEG)
+            )
         self.goal_rad = np.deg2rad(self.goal_deg)
         self.expected_travel = self.pitch_coefficient * self.goal_rad
         model, data = self.model, self.data
@@ -174,6 +191,7 @@ class ScrewEnv(gym.Env):
         self.position_torque_offset = self.preload_torque + POSITION_KD * data.qvel[self.finger_dofs]
         self.max_residual = max_residual
         self.steps = 0
+        self.reward_totals = np.zeros(3)
         return self.observation(), {"max_coupling_residual_m": max_residual}
 
     def step(self, action):
@@ -224,7 +242,18 @@ class ScrewEnv(gym.Env):
             and turn >= self.goal_rad
             and abs(travel - self.expected_travel) <= RESIDUAL_LIMIT
         )
-        reward = -1.0 if invalid else (previous_angle - data.qpos[self.hinge]) / TURN
+        reward = -1.0 if invalid else (previous_angle - data.qpos[self.hinge]) / ROTATION_SCALE
+        contacts = self.tip_contacts()
+        shaping = np.zeros(3)
+        if self.reward_mode == "relational" and not invalid:
+            shaping[0] = -0.0002 * max(0, 2 - int(contacts.sum())) # reward_support
+            # q = data.qpos[self.finger_qpos[::3]]
+            # lower, upper = self.finger_position_limits[:, ::3]
+            # margins = np.minimum(q - lower, upper - q)
+            # shaping[1] = -0.0001 * np.count_nonzero(contacts & (margins < 0.05))
+            shaping[2] = -0.00005 * (abs(self.residual()) / RESIDUAL_LIMIT) ** 2 # reward_residual
+            reward += float(shaping.sum())
+            self.reward_totals += shaping
         if success:
             reward += 1.0
         info = {
@@ -234,8 +263,19 @@ class ScrewEnv(gym.Env):
             "travel_m": float(travel),
             "max_coupling_residual_m": self.max_residual,
         }
+        if self.reward_mode == "relational":
+            info.update(
+                contact_count=int(contacts.sum()),
+                reward_support=float(shaping[0]),
+                # reward_joint_limit=float(shaping[1]),
+                reward_residual=float(shaping[2]),
+                episode_reward_support=float(self.reward_totals[0]),
+                # episode_reward_joint_limit=float(self.reward_totals[1]),
+                episode_reward_residual=float(self.reward_totals[2]),
+            )
         terminated = bool(success or invalid)
-        truncated = self.steps >= 800 and not terminated
+        truncated = self.steps >= self.max_episode_steps and not terminated
+        info.update(max_episode_steps=self.max_episode_steps, truncated=truncated)
         return self.observation(), float(reward), terminated, truncated, info
 
 
@@ -295,6 +335,7 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--action-mode", choices=ACTION_MODES, default="position")
     parser.add_argument("--observation-mode", choices=OBSERVATION_MODES, default="base")
+    parser.add_argument("--reward-mode", choices=REWARD_MODES, default="base")
     parser.add_argument("--curriculum", action="store_true",
                         help="Train progressively from 10 degrees to a full turn.")
     parser.add_argument("--output", type=Path,
@@ -302,6 +343,8 @@ def main():
     args = parser.parse_args()
     if args.steps <= 0:
         parser.error("--steps must be positive")
+    if args.max_episode_steps is not None and args.max_episode_steps <= 0:
+        parser.error("--max-episode-steps must be positive")
 
     from stable_baselines3 import PPO
     from stable_baselines3.common.monitor import Monitor
@@ -315,15 +358,41 @@ def main():
     output = args.output if args.output is not None else Path("runs") / f"screw_{args.action_mode}{suffix}"
     output.mkdir(parents=True, exist_ok=True)
     metrics = ("is_success", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
-    screw = ScrewEnv(args.action_mode, args.observation_mode)
+    screw = ScrewEnv(args.action_mode, args.observation_mode,
+                     max_episode_steps=args.max_episode_steps, reward_mode=args.reward_mode)
     curriculum = ScrewCurriculum(screw) if args.curriculum else None
     if curriculum is not None:
         metrics += ("goal_deg",)
+    if args.reward_mode == "relational":
+        metrics += ("contact_count", "episode_reward_support", "episode_reward_residual")
+    metrics += ("max_episode_steps", "truncated")
     env = Monitor(curriculum if curriculum is not None else screw,
                   str(output / "episodes"), info_keywords=metrics)
     agent = PPO(
-        "MlpPolicy", env, seed=args.seed, device="cpu", n_steps=256, batch_size=64,
-        policy_kwargs={"log_std_init": -2.0}, verbose=1,
+        "MlpPolicy",
+        env,
+        seed=args.seed,
+        device="cpu",
+
+        # learning_rate=1e-4,
+        gamma=0.999,
+        gae_lambda=0.98,
+
+        n_steps=2048,
+        batch_size=128,
+        # n_epochs=10,
+
+        # ent_coef=0.001,
+        # target_kl=0.02,
+
+        policy_kwargs={
+            "log_std_init": -0.5,
+            # "net_arch": {
+            #     "pi": [128, 128],
+            #     "vf": [128, 128],
+            # },
+        },
+        verbose=1,
     )
     try:
         agent.learn(total_timesteps=args.steps, log_interval=4)

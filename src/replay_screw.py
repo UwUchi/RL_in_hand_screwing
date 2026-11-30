@@ -116,6 +116,8 @@ def main():
                         help="Defaults to relative for run names containing _relative, otherwise base.")
     parser.add_argument("--goal-deg", type=float, default=FULL_TURN_DEG,
                         help="Clockwise target angle in degrees (default: 360).")
+    parser.add_argument("--max-episode-steps", type=int,
+                        help="Fixed control steps per episode (default: scaled by goal angle).")
     parser.add_argument("--episodes", type=int, default=1,
                         help="Number of episodes to replay.")
     parser.add_argument("--no-viewer", action="store_true",
@@ -125,6 +127,8 @@ def main():
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be positive")
+    if args.max_episode_steps is not None and args.max_episode_steps <= 0:
+        parser.error("--max-episode-steps must be positive")
     if not 0.0 < args.goal_deg <= FULL_TURN_DEG:
         parser.error("--goal-deg must be greater than 0 and at most 360.")
 
@@ -142,7 +146,8 @@ def main():
         # checked against the model; only the run name and this override carry it.
         print(f"Using action mode {mode!r}, but {run.name} implies {inferred!r}.")
     observation_mode = args.observation_mode or ("relative" if "relative" in run.name.split("_") else "base")
-    env = ScrewEnv(mode, observation_mode, goal_deg=args.goal_deg)
+    env = ScrewEnv(mode, observation_mode, goal_deg=args.goal_deg,
+                   max_episode_steps=args.max_episode_steps)
     agent = PPO.load(str(model_path), device="cpu")
     if agent.observation_space.shape != env.observation_space.shape:
         raise SystemExit(
@@ -150,13 +155,16 @@ def main():
             f"the {observation_mode!r} environment shape {env.observation_space.shape}. "
             "Set --observation-mode to match training."
         )
+    obs, _ = env.reset()
     print(f"Loaded {model_path.with_suffix('.zip')} ({agent.num_timesteps} timesteps); "
-          f"action mode: {mode}, observation mode: {observation_mode}, goal: {args.goal_deg:g} degrees.")
+          f"action mode: {mode}, observation mode: {observation_mode}, "
+          f"goal: {env.goal_deg:g} degrees, episode limit: {env.max_episode_steps} steps.")
 
     results = []
     if args.no_viewer:
         for episode in range(1, args.episodes + 1):
-            obs, _ = env.reset()
+            if episode > 1:
+                obs, _ = env.reset()
             summary = play_episode(episode, env, agent, obs, None, args.trace_contacts)
             if summary is not None:
                 results.append(summary)
@@ -167,7 +175,6 @@ def main():
             raise SystemExit(
                 f"MuJoCo viewer is unavailable ({error}); rerun with --no-viewer."
             ) from None
-        obs, _ = env.reset()
         try:
             session = mujoco.viewer.launch_passive(env.model, env.data)
         except Exception as error:
