@@ -288,7 +288,10 @@ class ScrewCurriculum(gym.Wrapper):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--steps", type=int, default=200_000)
+    parser.add_argument("--steps", type=int, default=200_000,
+                        help="Total environment steps used for training.")
+    parser.add_argument("--max-episode-steps", type=int,
+                        help="Fixed control steps per episode (default: scaled by goal angle).")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--action-mode", choices=ACTION_MODES, default="position")
     parser.add_argument("--observation-mode", choices=OBSERVATION_MODES, default="base")
