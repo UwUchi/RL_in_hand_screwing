@@ -16,13 +16,12 @@
 python -m pip install mujoco stable-baselines3
 python -m src.validate_screw
 python -m src.screw --steps 200000 --seed 0
-python -m src.screw --action-mode torque --steps 200000 --seed 0
 python -m src.screw --observation-mode relative --steps 200000 --seed 0 --output runs/screw_position_relative_seed0
 python -m src.screw --curriculum --steps 200000 --seed 0 --output runs/screw_position_curriculum_seed0
 python -m src.screw --curriculum --steps 200000 --max-episode-steps 800 --seed 0 --output runs/screw_curriculum_legacy_800
 ```
 
-机械臂保持预抓取姿态。每回合先建立三指接触，随后 PPO 以 100 Hz 控制九个手指关节。默认的 `position` 模式将九维动作缩放为最多 ±0.05 rad 的关节位置增量，由带限矩和力矩滤波的 PD 控制器执行。`torque` 模式使用原有的力矩动作。顺时针转满一圈且下降约 2 mm 即成功。耦合残差超过 0.1 mm 时终止回合，并记录为仿真异常。
+机械臂保持预抓取姿态。每回合先建立三指接触，随后 PPO 以 100 Hz 控制九个手指关节。对于 `动作空间`，这里采用位置控制，将九维动作缩放为最多 ±0.05 rad 的关节位置增量，由带限矩和力矩滤波的 PD 控制器执行。顺时针转满一圈且下降约 2 mm 即成功。耦合残差超过 0.1 mm 时终止回合，并记录为仿真异常。
 
 `--steps` 是训练总环境步数。默认的单回合控制步数上限为 `ceil(1900 × max(1, 目标角度 / 60°))`。60° 及以下用 1,900 步，120° 用 3,800 步，360° 用 11,400 步。每次重置时应用当前目标的上限。显式传入 `--max-episode-steps 800` 或 `--max-episode-steps 1900` 可用固定上限复现实验。
 

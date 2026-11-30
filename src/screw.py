@@ -25,7 +25,6 @@ CURRICULUM_MIN_SUCCESSES = 25
 POSITION_INCREMENT = 0.05  # rad per control step
 POSITION_KP = 4.0
 POSITION_KD = 0.10
-ACTION_MODES = ("position", "torque") # the available action modes
 OBSERVATION_MODES = ("base", "relative") # the available observation modes
 REWARD_MODES = ("base", "relational")
 TIP_POSITION_SCALE = 0.05  # m
@@ -35,18 +34,15 @@ TIP_FORCE_SCALE = 3.0  # N
 class ScrewEnv(gym.Env):
     """Hold the arm at the pregrasp pose and control nine finger joints."""
 
-    def __init__(self, action_mode="position", observation_mode="base", goal_deg=FULL_TURN_DEG,
+    def __init__(self, observation_mode="base", goal_deg=FULL_TURN_DEG,
                  *, max_episode_steps=None, reward_mode="base"):
         super().__init__()
-        if action_mode not in ACTION_MODES:
-            raise ValueError(f"Unknown action mode: {action_mode}")
         if observation_mode not in OBSERVATION_MODES:
             raise ValueError(f"Unknown observation mode: {observation_mode}")
         if reward_mode not in REWARD_MODES:
             raise ValueError(f"Unknown reward mode: {reward_mode}")
         if max_episode_steps is not None and max_episode_steps <= 0:
             raise ValueError("The episode step limit must be positive.")
-        self.action_mode = action_mode
         self.observation_mode = observation_mode
         self.reward_mode = reward_mode
         self._fixed_max_episode_steps = max_episode_steps
@@ -197,15 +193,10 @@ class ScrewEnv(gym.Env):
     def step(self, action):
         model, data = self.model, self.data
         action = np.clip(action, -1.0, 1.0)
-        if self.action_mode == "position":
-            target_position = np.clip(
-                data.qpos[self.finger_qpos] + POSITION_INCREMENT * action,
-                *self.finger_position_limits,
-            )
-        else:
-            # Preserve the initial preload at zero and expose the full motor range.
-            available = self.torque_limit - np.sign(action) * self.preload_torque
-            torque = self.preload_torque + action * available
+        target_position = np.clip(
+            data.qpos[self.finger_qpos] + POSITION_INCREMENT * action,
+            *self.finger_position_limits,
+        )
         previous_angle = float(data.qpos[self.hinge])
         warning_counts = data.warning.number.copy()
         # Smooth abrupt torque changes at first contact (50 ms time constant).
@@ -214,13 +205,12 @@ class ScrewEnv(gym.Env):
         for _ in range(10):
             mujoco.mj_forward(model, data)
             self.hold_arm()
-            if self.action_mode == "position":
-                torque = np.clip(
-                    self.position_torque_offset
-                    + POSITION_KP * (target_position - data.qpos[self.finger_qpos])
-                    - POSITION_KD * data.qvel[self.finger_dofs],
-                    *self.finger_torque_limits,
-                )
+            torque = np.clip(
+                self.position_torque_offset
+                + POSITION_KP * (target_position - data.qpos[self.finger_qpos])
+                - POSITION_KD * data.qvel[self.finger_dofs],
+                *self.finger_torque_limits,
+            )
             data.ctrl[self.fingers] += blend * (torque - data.ctrl[self.fingers])
             mujoco.mj_step(model, data)
             residual = abs(self.residual())
@@ -333,13 +323,12 @@ def main():
     parser.add_argument("--max-episode-steps", type=int,
                         help="Fixed control steps per episode (default: scaled by goal angle).")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--action-mode", choices=ACTION_MODES, default="position")
     parser.add_argument("--observation-mode", choices=OBSERVATION_MODES, default="base")
     parser.add_argument("--reward-mode", choices=REWARD_MODES, default="base")
     parser.add_argument("--curriculum", action="store_true",
                         help="Train progressively from 10 degrees to a full turn.")
     parser.add_argument("--output", type=Path,
-                        help="Defaults to runs/screw_<action-mode> with _relative and _curriculum as applicable.")
+                        help="Defaults to runs/screw_ with _ObsRelative, _RewRelational and _curriculum as applicable.")
     args = parser.parse_args()
     if args.steps <= 0:
         parser.error("--steps must be positive")
@@ -352,13 +341,13 @@ def main():
     from src.validate_screw import validate
 
     validate()
-    suffix = "_relative" if args.observation_mode == "relative" else ""
+    filename_suffix = "_relative" if args.observation_mode == "relative" else ""
     if args.curriculum:
-        suffix += "_curriculum"
-    output = args.output if args.output is not None else Path("runs") / f"screw_{args.action_mode}{suffix}"
+        filename_suffix += "_curriculum"
+    output = args.output if args.output is not None else Path("runs") / f"screw_{filename_suffix}"
     output.mkdir(parents=True, exist_ok=True)
     metrics = ("is_success", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
-    screw = ScrewEnv(args.action_mode, args.observation_mode,
+    screw = ScrewEnv(args.observation_mode,
                      max_episode_steps=args.max_episode_steps, reward_mode=args.reward_mode)
     curriculum = ScrewCurriculum(screw) if args.curriculum else None
     if curriculum is not None:

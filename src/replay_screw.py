@@ -6,19 +6,13 @@ from pathlib import Path
 
 from stable_baselines3 import PPO
 
-from src.screw import ACTION_MODES, FULL_TURN_DEG, OBSERVATION_MODES, ScrewEnv
+from src.screw import FULL_TURN_DEG, OBSERVATION_MODES, ScrewEnv
 
 
 # ScrewEnv.step() advances ten physics steps per control step.
 PHYSICS_STEPS_PER_CONTROL = 10
 CONTACT_CONFIRMATION_STEPS = 3
 CONTACT_FOLLOWUP_STEPS = 10
-
-
-def infer_action_mode(run):
-    """Recognize standard position directories, including experiment suffixes."""
-    name = run.name
-    return "position" if name.endswith("_position") or name.startswith("screw_position_") else "torque"
 
 
 def focus_camera(viewer, env):
@@ -110,8 +104,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True,
                         help="Run directory, for example runs/screw_position.")
-    parser.add_argument("--action-mode", choices=ACTION_MODES,
-                        help="Defaults to the mode implied by the run directory name.")
     parser.add_argument("--observation-mode", choices=OBSERVATION_MODES,
                         help="Defaults to relative for run names containing _relative, otherwise base.")
     parser.add_argument("--goal-deg", type=float, default=FULL_TURN_DEG,
@@ -139,14 +131,8 @@ def main():
     if not model_path.with_suffix(".zip").is_file():
         parser.error(f"PPO model not found: {model_path.with_suffix('.zip')}")
 
-    inferred = infer_action_mode(run)
-    mode = args.action_mode or inferred
-    if args.action_mode and args.action_mode != inferred:
-        # Both modes share the same observation/action shapes, so the mode cannot be
-        # checked against the model; only the run name and this override carry it.
-        print(f"Using action mode {mode!r}, but {run.name} implies {inferred!r}.")
     observation_mode = args.observation_mode or ("relative" if "relative" in run.name.split("_") else "base")
-    env = ScrewEnv(mode, observation_mode, goal_deg=args.goal_deg,
+    env = ScrewEnv(observation_mode, goal_deg=args.goal_deg,
                    max_episode_steps=args.max_episode_steps)
     agent = PPO.load(str(model_path), device="cpu")
     if agent.observation_space.shape != env.observation_space.shape:
@@ -157,7 +143,7 @@ def main():
         )
     obs, _ = env.reset()
     print(f"Loaded {model_path.with_suffix('.zip')} ({agent.num_timesteps} timesteps); "
-          f"action mode: {mode}, observation mode: {observation_mode}, "
+          f"observation mode: {observation_mode}, "
           f"goal: {env.goal_deg:g} degrees, episode limit: {env.max_episode_steps} steps.")
 
     results = []
