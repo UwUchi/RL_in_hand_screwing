@@ -102,8 +102,8 @@ def play_episode(index, env, agent, obs, viewer, trace_contacts=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", type=Path, required=True,
-                        help="Run directory, for example runs/screw_position.")
+    parser.add_argument("--model-path", type=Path, required=True,
+                        help="Path to the trained model file.")
     parser.add_argument("--observation-mode", choices=OBSERVATION_MODES,
                         help="Defaults to relative for run names containing _relative, otherwise base.")
     parser.add_argument("--goal-deg", type=float, default=FULL_TURN_DEG,
@@ -124,14 +124,11 @@ def main():
     if not 0.0 < args.goal_deg <= FULL_TURN_DEG:
         parser.error("--goal-deg must be greater than 0 and at most 360.")
 
-    run = args.run
-    if not run.is_dir():
-        parser.error(f"Run directory does not exist: {run}")
-    model_path = run / "ppo_screw"
-    if not model_path.with_suffix(".zip").is_file():
-        parser.error(f"PPO model not found: {model_path.with_suffix('.zip')}")
+    model_path = args.model_path
+    if not model_path.is_file():
+        parser.error(f"Model file not found: {model_path}")
 
-    observation_mode = args.observation_mode or ("relative" if "relative" in run.name.split("_") else "base")
+    observation_mode = args.observation_mode or ("relative" if "relative" in model_path.parent.name.split("_") else "base")
     env = ScrewEnv(observation_mode, goal_deg=args.goal_deg,
                    max_episode_steps=args.max_episode_steps)
     agent = PPO.load(str(model_path), device="cpu")
