@@ -9,6 +9,7 @@ from pathlib import Path
 import gymnasium as gym
 import mujoco
 import numpy as np
+from stable_baselines3.common.callbacks import BaseCallback
 
 
 SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.xml"
@@ -16,9 +17,9 @@ RESIDUAL_LIMIT = 1e-4  # m
 TURN = 2.0 * np.pi
 FULL_TURN_DEG = 360.0
 ROTATION_SCALE = np.deg2rad(30.0)
-MIN_EPISODE_STEPS = 1500
+MIN_EPISODE_STEPS = 1900
 EPISODE_STEPS_REFERENCE_GOAL_DEG = 60.0
-CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 120, 360)
+CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 105, 110, 120, 130, 150, 170, 190, 360)
 CURRICULUM_MIN_STEPS = 5120
 CURRICULUM_WINDOW = 30
 CURRICULUM_MIN_SUCCESSES = 24
@@ -201,7 +202,7 @@ class ScrewEnv(gym.Env):
         warning_counts = data.warning.number.copy()
         # Smooth abrupt torque changes at first contact (50 ms time constant).
         blend = -np.expm1(-model.opt.timestep / 0.05)
-        invalid = False
+        nonfinite_steps = residual_exceedances = 0
         for _ in range(10):
             mujoco.mj_forward(model, data)
             self.hold_arm()
@@ -215,15 +216,14 @@ class ScrewEnv(gym.Env):
             mujoco.mj_step(model, data)
             residual = abs(self.residual())
             self.max_residual = max(self.max_residual, residual)
-            invalid = (
-                not np.isfinite(residual)
-                or residual > RESIDUAL_LIMIT
-                or np.any(data.warning.number > warning_counts)
-            )
-            if invalid:
-                break
+            nonfinite_steps += int(not np.isfinite(residual) or
+                                   not np.isfinite(data.qpos).all() or
+                                   not np.isfinite(data.qvel).all())
+            residual_exceedances += int(residual > RESIDUAL_LIMIT)
 
         mujoco.mj_forward(model, data)
+        # Monitor the noinvalid experiment without changing its termination rule.
+        invalid = False
         self.steps += 1
         turn = self.start_angle - data.qpos[self.hinge]
         travel = self.start_slide - data.qpos[self.slide]
@@ -242,6 +242,7 @@ class ScrewEnv(gym.Env):
             # margins = np.minimum(q - lower, upper - q)
             # shaping[1] = -0.0001 * np.count_nonzero(contacts & (margins < 0.05))
             shaping[2] = -0.00005 * (abs(self.residual()) / RESIDUAL_LIMIT) ** 2 # reward_residual
+            shaping[2] = 0.0
             reward += float(shaping.sum())
             self.reward_totals += shaping
         if success:
@@ -249,6 +250,9 @@ class ScrewEnv(gym.Env):
         info = {
             "is_success": bool(success),
             "simulation_anomaly": bool(invalid),
+            "nonfinite_substeps": nonfinite_steps,
+            "warning_count": int((data.warning.number - warning_counts).sum()),
+            "residual_exceedances": residual_exceedances,
             "turn_rad": float(turn),
             "travel_m": float(travel),
             "max_coupling_residual_m": self.max_residual,
@@ -277,6 +281,7 @@ class ScrewCurriculum(gym.Wrapper):
         self.stage_index = CURRICULUM_GOALS.index(start_goal_deg)
         self.env.set_goal_degrees(CURRICULUM_GOALS[self.stage_index])
         self.recent_successes = deque(maxlen=CURRICULUM_WINDOW)
+        self.mastered_goals = []
         self.stage_stats = {
             goal: {"goal_deg": goal, "steps": 0, "episodes": 0, "successes": 0,
                    "anomalies": 0, "mastered": False}
@@ -302,6 +307,7 @@ class ScrewCurriculum(gym.Wrapper):
                 and sum(self.recent_successes) >= CURRICULUM_MIN_SUCCESSES
             ):
                 stage["mastered"] = True
+                self.mastered_goals.append(goal)
                 print(f"Mastered {goal:g} degrees after {stage['steps']} stage steps.", flush=True)
                 if self.stage_index + 1 < len(CURRICULUM_GOALS):
                     self.stage_index += 1
@@ -309,11 +315,38 @@ class ScrewCurriculum(gym.Wrapper):
                     self.recent_successes.clear()
         return observation, reward, terminated, truncated, info
 
+    def pop_mastered_goals(self):
+        goals, self.mastered_goals = self.mastered_goals, []
+        return goals
+
     def save_stage_stats(self, path):
         with path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=tuple(self.stage_stats[CURRICULUM_GOALS[0]]))
             writer.writeheader()
             writer.writerows(self.stage_stats.values())
+
+
+class SaveMasteredStage(BaseCallback):
+    """Write one policy snapshot per newly mastered curriculum stage."""
+
+    def __init__(self, curriculum, directory):
+        super().__init__()
+        self.curriculum = curriculum
+        self.directory = directory
+
+    def _flush(self):
+        for goal in self.curriculum.pop_mastered_goals():
+            self.directory.mkdir(parents=True, exist_ok=True)
+            path = self.directory / f"ppo_screw_stage_{goal:g}deg"
+            self.model.save(path)
+            print(f"Saved {goal:g} degree stage policy to {path}.zip", flush=True)
+
+    def _on_step(self):
+        self._flush()
+        return True
+
+    def _on_training_end(self):
+        self._flush()
 
 
 def main():
@@ -351,7 +384,7 @@ def main():
             parser.error("--resume requires a new --output directory")
 
     from stable_baselines3 import PPO
-    from stable_baselines3.common.callbacks import CheckpointCallback
+    from stable_baselines3.common.callbacks import CallbackList, CheckpointCallback
     from stable_baselines3.common.monitor import Monitor
 
     from src.validate_screw import validate
@@ -413,7 +446,11 @@ def main():
                 name_prefix="ppo_screw",
                 verbose=2,
             )
-        agent.learn(total_timesteps=args.steps, callback=checkpoint,
+        callbacks = [checkpoint] if checkpoint is not None else []
+        if curriculum is not None:
+            callbacks.append(SaveMasteredStage(curriculum, output / "curriculum_policies"))
+        agent.learn(total_timesteps=args.steps,
+                    callback=CallbackList(callbacks) if callbacks else None,
                     reset_num_timesteps=args.resume is None, log_interval=4)
         agent.save(output / "ppo_screw")
         if curriculum is not None:
