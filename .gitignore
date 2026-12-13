@@ -2,3 +2,4 @@ Ref/
 *.step
 runs/
 __pycache__/
+.venv/

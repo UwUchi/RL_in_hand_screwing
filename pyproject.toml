@@ -1,0 +1,13 @@
+[project]
+name = "mujoco-rl"
+version = "0.1.0"
+description = "PPO-based dexterous hand screwing on a Flexiv Rizon 4s + Allegro Hand in MuJoCo"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "gymnasium>=1.4.0",
+    "mujoco>=4.1.0",
+    "numpy>=2.5.5",
+    "stable-baselines3>=2.9.2",
+    "torch>=2.15.0",
+]

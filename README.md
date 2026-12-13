@@ -8,6 +8,26 @@
 - Training framework: Gymnasium + Stable-Baselines3
 - Real-world deployment: Future objective
 
+## 环境配置（uv）
+
+项目使用 [uv](https://docs.astral.sh/uv/) 管理 Python 3.12 与依赖，`pyproject.toml` 和 `uv.lock` 是唯一的环境来源。
+
+```powershell
+uv sync
+uv run python -m src.validate_screw
+```
+
+`uv sync` 会在仓库内创建 `.venv`，并按 `uv.lock` 安装 `mujoco`、`gymnasium`、`stable-baselines3`、`torch`（CPU 版）和 `numpy`。本机没有 Python 3.12 时 uv 会自动下载。
+
+`uv run python -m ...` 无需预先激活虚拟环境。若已在 shell 中激活 `.venv`，也可以直接使用下文原有的 `python -m ...` 命令。
+
+国内网络可先设置镜像再同步：
+
+```powershell
+$env:UV_DEFAULT_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
+uv sync
+```
+
 ## 螺母旋拧训练
 
 在仓库根目录运行以下命令。训练入口会先复查重力、正反转和指尖加载。
