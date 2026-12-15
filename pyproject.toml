@@ -7,6 +7,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "gymnasium>=1.4.0",
     "mujoco>=4.1.0",
+    "mujoco-warp>=4.1.0",
     "numpy>=2.5.5",
     "stable-baselines3>=2.9.2",
     "torch>=2.15.0",
