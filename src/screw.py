@@ -51,9 +51,11 @@ class ScrewEnv(gym.Env):
         self.model = mujoco.MjModel.from_xml_path(str(SCENE))
         self.data = mujoco.MjData(self.model)
         model = self.model
-        self.arm = [model.actuator(f"joint{i}").id for i in range(1, 8)]
+        arm_names = [f"joint{i}" for i in range(1, 8)]
+        arm_joints = [model.joint(name) for name in arm_names]
+        self.arm = [model.actuator(name).id for name in arm_names]
         self.fingers = [model.actuator(f"joint_{i}_0").id for i in range(9)]
-        self.arm_dofs = [model.joint(f"joint{i}").dofadr[0] for i in range(1, 8)]
+        self.arm_dofs = [joint.dofadr[0] for joint in arm_joints]
         finger_joints = [model.joint(f"joint_{i}_0") for i in range(9)]
         self.finger_dofs = [joint.dofadr[0] for joint in finger_joints]
         self.finger_qpos = [joint.qposadr[0] for joint in finger_joints]
@@ -70,6 +72,10 @@ class ScrewEnv(gym.Env):
         ]
         self.pitch_coefficient = model.eq_data[model.equality("nut_screw").id, 1]
         self.pregrasp = model.key("screw_pregrasp")
+        self.arm_locks = [model.equality(f"lock_{name}").id for name in arm_names]
+        arm_qpos = [joint.qposadr[0] for joint in arm_joints]
+        # Single-joint equalities express their target relative to qpos0.
+        model.eq_data[self.arm_locks, 0] = self.pregrasp.qpos[arm_qpos] - model.qpos0[arm_qpos]
         self.finger_torque_limits = model.actuator_ctrlrange[self.fingers].T
         self.torque_limit = self.finger_torque_limits[1]
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(9,), dtype=np.float32)
@@ -172,6 +178,7 @@ class ScrewEnv(gym.Env):
         # Keyframe reset preserves externally applied forces from the previous run.
         mujoco.mj_resetData(model, data)
         mujoco.mj_resetDataKeyframe(model, data, self.pregrasp.id)
+        data.eq_active[self.arm_locks] = True
         max_residual = 0.0
         for _ in range(100):
             mujoco.mj_forward(model, data)

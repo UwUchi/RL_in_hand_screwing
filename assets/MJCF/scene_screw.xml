@@ -76,6 +76,14 @@
     <joint name="nut_screw" joint1="nut_slide" joint2="nut_hinge"
            polycoef="0 0.0003183 0 0 0"
            solref="0.002 1" solimp="0.9999 0.9999 0.001 0.5 2"/>
+    <!-- ScrewEnv sets the lock targets from screw_pregrasp and activates them during reset. -->
+    <joint name="lock_joint1" joint1="joint1" active="false" solref="0.002 1" solimp="0.9999 0.9999 0.001 0.5 2"/>
+    <joint name="lock_joint2" joint1="joint2" active="false" solref="0.002 1" solimp="0.9999 0.9999 0.001 0.5 2"/>
+    <joint name="lock_joint3" joint1="joint3" active="false" solref="0.002 1" solimp="0.9999 0.9999 0.001 0.5 2"/>
+    <joint name="lock_joint4" joint1="joint4" active="false" solref="0.002 1" solimp="0.9999 0.9999 0.001 0.5 2"/>
+    <joint name="lock_joint5" joint1="joint5" active="false" solref="0.002 1" solimp="0.9999 0.9999 0.001 0.5 2"/>
+    <joint name="lock_joint6" joint1="joint6" active="false" solref="0.002 1" solimp="0.9999 0.9999 0.001 0.5 2"/>
+    <joint name="lock_joint7" joint1="joint7" active="false" solref="0.002 1" solimp="0.9999 0.9999 0.001 0.5 2"/>
   </equality>
 
   <keyframe>
