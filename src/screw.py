@@ -20,6 +20,7 @@ ROTATION_SCALE = np.deg2rad(30.0)
 REW_ROT_MAX = 0.008  # 0.24 degrees of forward rotation per control step
 DRIVE_TORQUE_REFERENCE = 0.10  # N m, calibrated against the 105-degree policy replay
 DRIVE_REWARD_WEIGHT = 5e-5  # per finger, for a total ceiling of 1.5e-4 per step
+ENERGY_REWARD_WEIGHT = 0.01  # reward per joule of absolute finger work
 MIN_EPISODE_STEPS = 1900
 EPISODE_STEPS_REFERENCE_GOAL_DEG = 60.0
 CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 105, 110, 120, 130, 150, 170, 190, 360)
@@ -238,7 +239,7 @@ class ScrewEnv(gym.Env):
         self.position_torque_offset = self.preload_torque + POSITION_KD * data.qvel[self.finger_dofs]
         self.max_residual = max_residual
         self.steps = 0
-        self.reward_totals = np.zeros(4)
+        self.reward_totals = np.zeros(5)
         return self.observation(), {"max_coupling_residual_m": max_residual}
 
     def step(self, action):
@@ -253,6 +254,8 @@ class ScrewEnv(gym.Env):
         # Smooth abrupt torque changes at first contact (50 ms time constant).
         blend = -np.expm1(-model.opt.timestep / 0.05)
         nonfinite_steps = residual_exceedances = 0
+        relational = self.reward_mode == "relational"
+        finger_energy = 0.0
         for _ in range(10):
             mujoco.mj_forward(model, data)
             self.hold_arm()
@@ -263,7 +266,13 @@ class ScrewEnv(gym.Env):
                 *self.finger_torque_limits,
             )
             data.ctrl[self.fingers] += blend * (torque - data.ctrl[self.fingers])
+            if relational:
+                finger_velocity = data.qvel[self.finger_dofs]
             mujoco.mj_step(model, data)
+            if relational:
+                # mj_step computes actuator torque at the start of the substep.
+                finger_power = data.qfrc_actuator[self.finger_dofs] * finger_velocity
+                finger_energy += np.abs(finger_power).sum() * model.opt.timestep
             residual = abs(self.residual())
             self.max_residual = max(self.max_residual, residual)
             nonfinite_steps += int(not np.isfinite(residual) or
@@ -285,8 +294,8 @@ class ScrewEnv(gym.Env):
         reward_rotation = min((previous_angle - data.qpos[self.hinge]) / ROTATION_SCALE, REW_ROT_MAX)
         reward = -1.0 if invalid else reward_rotation
         contacts = self.tip_contacts()
-        shaping = np.zeros(4)
-        if self.reward_mode == "relational" and not invalid:
+        shaping = np.zeros(5)
+        if relational and not invalid:
             shaping[0] = -0.0002 * max(0, 2 - int(contacts.sum())) # reward_support
             shaping[0] = 0.0
             pose_error = data.qpos[self.finger_qpos] - self.start_finger_position
@@ -295,6 +304,7 @@ class ScrewEnv(gym.Env):
             shaping[2] = 0.0
             drive_torques = np.maximum(0.0, self.finger_drive_torques())
             shaping[3] = DRIVE_REWARD_WEIGHT * np.tanh(drive_torques / DRIVE_TORQUE_REFERENCE).sum()
+            shaping[4] = -ENERGY_REWARD_WEIGHT * finger_energy
             reward += float(shaping.sum())
             self.reward_totals += shaping
         if success:
@@ -309,17 +319,19 @@ class ScrewEnv(gym.Env):
             "travel_m": float(travel),
             "max_coupling_residual_m": self.max_residual,
         }
-        if self.reward_mode == "relational":
+        if relational:
             info.update(
                 contact_count=int(contacts.sum()),
                 reward_support=float(shaping[0]),
                 reward_pose=float(shaping[1]),
                 reward_residual=float(shaping[2]),
                 reward_drive=float(shaping[3]),
+                reward_energy=float(shaping[4]),
                 episode_reward_support=float(self.reward_totals[0]),
                 episode_reward_pose=float(self.reward_totals[1]),
                 episode_reward_residual=float(self.reward_totals[2]),
                 episode_reward_drive=float(self.reward_totals[3]),
+                episode_reward_energy=float(self.reward_totals[4]),
             )
         terminated = bool(success or invalid)
         truncated = self.steps >= self.max_episode_steps and not terminated
@@ -458,7 +470,7 @@ def main():
         metrics += ("goal_deg",)
     if args.reward_mode == "relational":
         metrics += ("contact_count", "episode_reward_support", "episode_reward_pose",
-                    "episode_reward_drive")
+                    "episode_reward_drive", "episode_reward_energy")
     metrics += ("max_episode_steps", "truncated")
     env = Monitor(curriculum if curriculum is not None else screw,
                   str(output / "episodes"), info_keywords=metrics)
