@@ -130,15 +130,21 @@ class ScrewEnv(gym.Env):
 
     def preload_fingers(self, tangential_force=0.0):
         model, data = self.model, self.data
+        # 1. 基础广义力：抵消重力/科氏力偏置 + 阻尼项
         torque = data.qfrc_bias[self.finger_dofs] - 0.1 * data.qvel[self.finger_dofs]
-        for tip in self.tips:
+
+        for tip in self.tips:                      # 三个 f4 网格指尖
+            # 2. 构造期望的末端笛卡尔力
             radial = data.geom_xpos[tip] - data.xpos[self.nut_body]
-            radial[2] = 0.0
-            radial /= np.linalg.norm(radial)
-            tangent = np.array([radial[1], -radial[0], 0.0])
-            force = -3.0 * radial + tangential_force * tangent
+            radial[2] = 0.0                        # 只取水平面内方向
+            radial /= np.linalg.norm(radial)       # 指向螺母外侧的单位向量
+            tangent = np.array([radial[1], -radial[0], 0.0])   # 顺时针切向（radial × z）
+            force = -3.0 * radial + tangential_force * tangent # 3N 向内握力 + 可选切向力
+            # 3. 雅可比转置：末端力 → 手指关节广义力矩
             mujoco.mj_jacGeom(model, data, self.tip_jacobian, None, tip)
             torque += self.tip_jacobian[:, self.finger_dofs].T @ force
+
+        # 4. 限幅后写入执行器控制量（gear=1，ctrl 即关节力矩）
         data.ctrl[self.fingers] = np.clip(torque, -self.torque_limit, self.torque_limit)
 
     def tip_normal_forces(self):
