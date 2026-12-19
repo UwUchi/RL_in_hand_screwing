@@ -59,7 +59,6 @@ python -m src.screw --curriculum --steps 200000 --max-episode-steps 800 --seed 0
 python -m src.replay_screw --run runs/screw_position --episodes 3 --max-episode-steps 800
 python -m src.replay_screw --run runs/screw_torque --episodes 1 --max-episode-steps 800
 python -m src.replay_screw --run runs/screw_position --episodes 1 --no-viewer --max-episode-steps 800
-python -m src.replay_screw --run runs/screw_position_relative_seed0 --no-viewer --trace-contacts --max-episode-steps 800
 python -m src.replay_screw --run runs/screw_position_curriculum_seed0 --goal-deg 30 --no-viewer --max-episode-steps 800
 ```
 
@@ -69,4 +68,4 @@ python -m src.replay_screw --run runs/screw_position_curriculum_seed0 --goal-deg
 
 回放采用与训练相同的角度计算规则，并显示实际步数上限。复现已有模型的原始评估结果时，指定与训练一致的 `--max-episode-steps`。早期基础、相对观测和短角度课程模型使用 800 步，60° 奖励对照模型使用 1,900 步。
 
-回放使用确定性动作，默认打开 MuJoCo 窗口按 100 Hz 实时播放。`--no-viewer` 在终端打印每回合结果。`--trace-contacts` 额外报告逐指重新接触事件。连续 3 步脱离、随后连续 3 步接触记为一次事件，并报告确认后的最多 10 步内螺母转角的净变化。
+回放使用确定性动作，默认打开 MuJoCo 窗口按 100 Hz 实时播放。`--no-viewer` 在终端打印每回合结果。

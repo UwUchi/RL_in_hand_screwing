@@ -19,46 +19,17 @@ def focus_camera(viewer, env):
     """Point the free camera at the nut instead of the whole cell."""
     viewer.cam.lookat[:] = env.data.xpos[env.nut_body]
     viewer.cam.distance = 0.6
-    viewer.cam.azimuth = 135.0
-    viewer.cam.elevation = -20.0
+    viewer.cam.azimuth = -110.0
+    viewer.cam.elevation = -30.0
 
 
-def report_recontacts(trace, tip_count):
-    for tip in range(tip_count):
-        contact_streak = 0
-        absent_streak = 0
-        released = False
-        events = []
-        for step, (contacts, turn) in enumerate(trace):
-            if not contacts[tip]:
-                contact_streak = 0
-                absent_streak += 1
-                if absent_streak >= CONTACT_CONFIRMATION_STEPS:
-                    released = True
-                continue
-            absent_streak = 0
-            contact_streak += 1
-            if released and contact_streak == CONTACT_CONFIRMATION_STEPS:
-                end = min(step + CONTACT_FOLLOWUP_STEPS, len(trace) - 1)
-                if end > step:
-                    delta = trace[end][1] - turn
-                    events.append(f"step {step}: {delta:+.4f} rad over {end - step} steps")
-                else:
-                    events.append(f"step {step}: no follow-up steps")
-                released = False
-        print(f"  Tip {tip + 1}: {len(events)} recontact(s)")
-        for event in events:
-            print(f"    {event}")
-
-
-def play_episode(index, env, agent, obs, viewer, trace_contacts=False):
+def play_episode(index, env, agent, obs, viewer):
     control_dt = env.model.opt.timestep * PHYSICS_STEPS_PER_CONTROL
     next_frame = time.perf_counter()
     total_reward = 0.0
     steps = 0
     info = {}
     truncated = False
-    contact_trace = [(env.tip_contacts(), 0.0)] if trace_contacts else None
     if viewer is not None:
         viewer.sync()
     while viewer is None or viewer.is_running():
@@ -66,8 +37,6 @@ def play_episode(index, env, agent, obs, viewer, trace_contacts=False):
         obs, reward, terminated, truncated, info = env.step(action)
         total_reward += reward
         steps += 1
-        if contact_trace is not None:
-            contact_trace.append((env.tip_contacts(), info["turn_rad"]))
         if viewer is not None:
             viewer.sync()
             # Keep the replay at 100 Hz without accumulating drift.
@@ -95,8 +64,6 @@ def play_episode(index, env, agent, obs, viewer, trace_contacts=False):
         f"turn={info['turn_rad']:+.4f} rad, travel={1e3 * info['travel_m']:+.4f} mm, "
         f"residual={1e3 * info['max_coupling_residual_m']:.4f} mm"
     )
-    if contact_trace is not None:
-        report_recontacts(contact_trace, len(env.tips))
     return {"success": bool(info["is_success"]), "anomaly": bool(info["simulation_anomaly"])}
 
 
@@ -114,8 +81,6 @@ def main():
                         help="Number of episodes to replay.")
     parser.add_argument("--no-viewer", action="store_true",
                         help="Run without the interactive MuJoCo viewer.")
-    parser.add_argument("--trace-contacts", action="store_true",
-                        help="Report each confirmed fingertip recontact and the subsequent turn.")
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be positive")
@@ -148,7 +113,7 @@ def main():
         for episode in range(1, args.episodes + 1):
             if episode > 1:
                 obs, _ = env.reset()
-            summary = play_episode(episode, env, agent, obs, None, args.trace_contacts)
+            summary = play_episode(episode, env, agent, obs, None)
             if summary is not None:
                 results.append(summary)
     else:
@@ -169,7 +134,7 @@ def main():
             for episode in range(1, args.episodes + 1):
                 if episode > 1:
                     obs, _ = env.reset()
-                summary = play_episode(episode, env, agent, obs, viewer, args.trace_contacts)
+                summary = play_episode(episode, env, agent, obs, viewer)
                 if summary is not None:
                     results.append(summary)
                 if not viewer.is_running():
