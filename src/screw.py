@@ -16,6 +16,7 @@ SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.x
 RESIDUAL_LIMIT = 1e-4  # m
 TURN = 2.0 * np.pi
 FULL_TURN_DEG = 360.0
+INITIAL_PHASE_LIMIT = np.deg2rad(15.0)
 ROTATION_SCALE = np.deg2rad(30.0)
 REW_ROT_MAX = 0.008  # 0.24 degrees of forward rotation per control step
 DRIVE_TORQUE_REFERENCE = 0.10  # N m, calibrated against the 105-degree policy replay
@@ -228,6 +229,9 @@ class ScrewEnv(gym.Env):
         # Keyframe reset preserves externally applied forces from the previous run.
         mujoco.mj_resetData(model, data)
         mujoco.mj_resetDataKeyframe(model, data, self.pregrasp.id)
+        phase_offset = self.np_random.uniform(-INITIAL_PHASE_LIMIT, INITIAL_PHASE_LIMIT)
+        data.qpos[self.hinge] += phase_offset
+        data.qpos[self.slide] += self.pitch_coefficient * phase_offset
         data.eq_active[self.arm_locks] = True
         max_residual = 0.0
         for _ in range(100):
