@@ -452,7 +452,7 @@ def main():
     parser.add_argument("--checkpoint-every", type=int,
                         help="Save an intermediate model after this many additional environment steps.")
     parser.add_argument("--output", type=Path,
-                        help="Defaults to runs/screw_ with _ObsRelative, _RewRelational and _curriculum as applicable.")
+                        help="Defaults to runs/screw. Must be new if --resume is used.")
     args = parser.parse_args()
     if args.steps <= 0:
         parser.error("--steps must be positive")
@@ -475,10 +475,7 @@ def main():
     from src.validate_screw import validate
 
     validate()
-    filename_suffix = "_relative" if args.observation_mode == "relative" else ""
-    if args.curriculum:
-        filename_suffix += "_curriculum"
-    output = args.output if args.output is not None else Path("runs") / f"screw_{filename_suffix}"
+    output = args.output if args.output is not None else Path("runs") / "screw"
     output.mkdir(parents=True, exist_ok=args.resume is None)
     metrics = ("is_success", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
     screw = ScrewEnv(args.observation_mode,
