@@ -13,6 +13,7 @@ from stable_baselines3.common.callbacks import BaseCallback
 
 
 SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.xml"
+SCENES = {"mesh": SCENE, "primitive": SCENE.with_name("scene_screw_primitive.xml")}
 RESIDUAL_LIMIT = 1e-4  # m
 TURN = 2.0 * np.pi
 FULL_TURN_DEG = 360.0
@@ -49,7 +50,7 @@ class ScrewEnv(gym.Env):
     """Hold the arm at the pregrasp pose and control nine finger joints."""
 
     def __init__(self, observation_mode="base", goal_deg=FULL_TURN_DEG,
-                 *, max_episode_steps=None, reward_mode="base"):
+                 *, max_episode_steps=None, reward_mode="base", scene="mesh"):
         super().__init__()
         if observation_mode not in OBSERVATION_MODES:
             raise ValueError(f"Unknown observation mode: {observation_mode}")
@@ -61,7 +62,7 @@ class ScrewEnv(gym.Env):
         self.reward_mode = reward_mode
         self._fixed_max_episode_steps = max_episode_steps
         self.set_goal_degrees(goal_deg)
-        self.model = mujoco.MjModel.from_xml_path(str(SCENE))
+        self.model = mujoco.MjModel.from_xml_path(str(SCENES[scene]))
         self.data = mujoco.MjData(self.model)
         model = self.model
         arm_names = [f"joint{i}" for i in range(1, 8)]
@@ -77,8 +78,11 @@ class ScrewEnv(gym.Env):
         hinge_joint = model.joint("nut_hinge")
         self.hinge = hinge_joint.qposadr[0]
         self.hinge_joint_id = hinge_joint.id
-        self.nut = model.geom("nut_collision").id
         self.nut_body = model.body("nut").id
+        self.nut_geoms = {
+            i for i, body in enumerate(model.geom_bodyid)
+            if body == self.nut_body and (model.geom_contype[i] or model.geom_conaffinity[i])
+        }
         finger_by_body = {int(joint.bodyid[0]): i for i, joint in enumerate(finger_joints[::3])}
         for body, parent in enumerate(model.body_parentid):
             if body not in finger_by_body and parent in finger_by_body:
@@ -88,12 +92,16 @@ class ScrewEnv(gym.Env):
             for geom, body in enumerate(model.geom_bodyid)
             if body in finger_by_body
         }
-        self.tips = [
-            geom for geom in range(model.ngeom)
-            if model.geom_group[geom] == 3
-            and model.geom_dataid[geom] == model.mesh("f4").id
-            and model.geom_type[geom] == mujoco.mjtGeom.mjGEOM_MESH
-        ]
+        if scene == "primitive":
+            self.tips = [model.geom(f"tip_{i}_collision").id for i in range(1, 4)]
+        else:
+            tip_mesh = model.mesh("f4").id
+            self.tips = [
+                geom for geom in range(model.ngeom)
+                if model.geom_group[geom] == 3
+                and model.geom_type[geom] == mujoco.mjtGeom.mjGEOM_MESH
+                and model.geom_dataid[geom] == tip_mesh
+            ]
         self.pitch_coefficient = model.eq_data[model.equality("nut_screw").id, 1]
         self.pregrasp = model.key("screw_pregrasp")
         self.arm_locks = [model.equality(f"lock_{name}").id for name in arm_names]
@@ -121,9 +129,9 @@ class ScrewEnv(gym.Env):
     def tip_contacts(self):
         contacting = set()
         for contact in self.data.contact[:self.data.ncon]:
-            if contact.geom1 == self.nut:
+            if contact.geom1 in self.nut_geoms:
                 contacting.add(contact.geom2)
-            elif contact.geom2 == self.nut:
+            elif contact.geom2 in self.nut_geoms:
                 contacting.add(contact.geom1)
         return np.array([tip in contacting for tip in self.tips])
 
@@ -140,7 +148,7 @@ class ScrewEnv(gym.Env):
         # 1. 基础广义力：抵消重力/科氏力偏置 + 阻尼项
         torque = data.qfrc_bias[self.finger_dofs] - 0.1 * data.qvel[self.finger_dofs]
 
-        for tip in self.tips:                      # 三个 f4 网格指尖
+        for tip in self.tips:
             # 2. 构造期望的末端笛卡尔力
             radial = data.geom_xpos[tip] - data.xpos[self.nut_body]
             radial[2] = 0.0                        # 只取水平面内方向
@@ -160,9 +168,9 @@ class ScrewEnv(gym.Env):
         for index, contact in enumerate(self.data.contact[:self.data.ncon]):
             if contact.efc_address < 0:
                 continue
-            if contact.geom1 == self.nut:
+            if contact.geom1 in self.nut_geoms:
                 tip = contact.geom2
-            elif contact.geom2 == self.nut:
+            elif contact.geom2 in self.nut_geoms:
                 tip = contact.geom1
             else:
                 continue
@@ -182,10 +190,10 @@ class ScrewEnv(gym.Env):
             if contact.efc_address < 0:
                 continue
             # MuJoCo reports the wrench on geom2 in the contact frame.
-            if contact.geom2 == self.nut:
+            if contact.geom2 in self.nut_geoms:
                 finger = self.finger_by_geom.get(contact.geom1)
                 sign = 1.0
-            elif contact.geom1 == self.nut:
+            elif contact.geom1 in self.nut_geoms:
                 finger = self.finger_by_geom.get(contact.geom2)
                 sign = -1.0
             else:
@@ -317,14 +325,15 @@ class ScrewEnv(gym.Env):
         contacts = self.tip_contacts()
         shaping = np.zeros(6)
         if relational and not invalid:
-            shaping[0] = -0.0002 * max(0, 2 - int(contacts.sum())) # reward_support
+            # shaping[0] = -0.0002 * max(0, 2 - int(contacts.sum())) # reward_support
             shaping[0] = 0.0
             pose_error = data.qpos[self.finger_qpos] - self.start_finger_position
             shaping[1] = -POSE_PENALTY_WEIGHT * np.sum(pose_error ** 2)
-            shaping[2] = -0.00005 * (abs(self.residual()) / RESIDUAL_LIMIT) ** 2 # reward_residual
+            # shaping[2] = -0.00005 * (abs(self.residual()) / RESIDUAL_LIMIT) ** 2 # reward_residual
             shaping[2] = 0.0
-            drive_torques = np.maximum(0.0, self.finger_drive_torques())
-            shaping[3] = DRIVE_REWARD_WEIGHT * np.tanh(drive_torques / DRIVE_TORQUE_REFERENCE).sum()
+            # drive_torques = np.maximum(0.0, self.finger_drive_torques())
+            # shaping[3] = DRIVE_REWARD_WEIGHT * np.tanh(drive_torques / DRIVE_TORQUE_REFERENCE).sum()
+            shaping[3] = 0.0
             shaping[4] = -ENERGY_REWARD_WEIGHT * finger_energy
             shaping[5] = -TORQUE_REWARD_WEIGHT * (finger_torque_squared_sum / physics_substeps)
             # shaping[5] = 0.0
@@ -442,6 +451,7 @@ class SaveMasteredStage(BaseCallback):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scene", choices=SCENES, default="mesh")
     parser.add_argument("--steps", type=int, default=200_000,
                         help="Total environment steps used for training.")
     parser.add_argument("--max-episode-steps", type=int,
@@ -480,11 +490,11 @@ def main():
 
     from src.validate_screw import validate
 
-    validate()
+    validate(args.scene)
     output = args.output if args.output is not None else Path("runs") / "screw"
     output.mkdir(parents=True, exist_ok=args.resume is None)
     metrics = ("is_success", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
-    screw = ScrewEnv(args.observation_mode,
+    screw = ScrewEnv(args.observation_mode, scene=args.scene,
                      max_episode_steps=args.max_episode_steps, reward_mode=args.reward_mode)
     start_goal_deg = args.curriculum_start_deg or CURRICULUM_GOALS[0]
     curriculum = ScrewCurriculum(screw, start_goal_deg) if args.curriculum else None

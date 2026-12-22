@@ -1,5 +1,17 @@
 # 基于强化学习的多指手旋拧操作动作生成
 
+## 切换旋拧场景的碰撞模型
+
+训练、验证和回放默认使用 `--scene mesh`。选择 `--scene primitive` 时，`scene_screw_primitive.xml` 引入 `robot_primitive.xml`，保留视觉网格，使用圆柱、胶囊、球和盒子计算碰撞。三个球形指尖抓取由六个盒子围成的螺母。可在 MuJoCo Viewer 中查看第 3 组碰撞体。
+
+在项目根目录运行以下命令。请为两种场景指定不同的输出目录，回放和续训时显式选择训练时的场景。
+
+```powershell
+python -m src.validate_screw --scene primitive
+python -m src.screw --scene primitive --steps 200000 --output runs/screw_primitive
+python -m src.replay_screw --scene primitive --model-path runs/screw_primitive/ppo_screw.zip
+```
+
 # Current Scope
 - Simulator: MuJoCo
 - Robot: Flexiv Rizon 4s + Allegro Hand V5 3 Finger

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from stable_baselines3 import PPO
 
-from src.screw import FULL_TURN_DEG, OBSERVATION_MODES, ScrewEnv
+from src.screw import SCENES, FULL_TURN_DEG, OBSERVATION_MODES, ScrewEnv
 
 
 # ScrewEnv.step() advances ten physics steps per control step.
@@ -69,6 +69,7 @@ def play_episode(index, env, agent, obs, viewer):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scene", choices=SCENES, default="mesh")
     parser.add_argument("--model-path", type=Path, required=True,
                         help="Path to the trained model file.")
     parser.add_argument("--observation-mode", choices=OBSERVATION_MODES,
@@ -94,7 +95,7 @@ def main():
         parser.error(f"Model file not found: {model_path}")
 
     observation_mode = args.observation_mode or ("relative" if "relative" in model_path.parent.name.split("_") else "base")
-    env = ScrewEnv(observation_mode, goal_deg=args.goal_deg,
+    env = ScrewEnv(observation_mode, scene=args.scene, goal_deg=args.goal_deg,
                    max_episode_steps=args.max_episode_steps)
     agent = PPO.load(str(model_path), device="cpu")
     if agent.observation_space.shape != env.observation_space.shape:

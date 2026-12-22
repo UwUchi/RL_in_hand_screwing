@@ -1,9 +1,11 @@
 """Dynamic acceptance checks for the screw scene."""
 
+import argparse
+
 import mujoco
 import numpy as np
 
-from src.screw import RESIDUAL_LIMIT, TURN, ScrewEnv
+from src.screw import SCENES, RESIDUAL_LIMIT, TURN, ScrewEnv
 
 
 PALM_POSITION_LIMIT_M = 1e-5
@@ -16,8 +18,8 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def validate():
-    env = ScrewEnv()
+def validate(scene="mesh"):
+    env = ScrewEnv(scene=scene)
     model, data = env.model, env.data
     head = model.geom("bolt_head_collision").id
     hinge_dof = model.joint("nut_hinge").dofadr[0]
@@ -33,7 +35,7 @@ def validate():
             max_residual = max(max_residual, abs(env.residual()))
             max_downward_motion = max(max_downward_motion, -data.qpos[env.slide])
             touched_head |= any(
-                {contact.geom1, contact.geom2} == {head, env.nut}
+                head in contact.geom and any(g in env.nut_geoms for g in contact.geom)
                 for contact in data.contact[:data.ncon]
             )
             if torque and np.sign(torque) * data.qpos[env.hinge] >= TURN:
@@ -89,4 +91,6 @@ def validate():
 
 
 if __name__ == "__main__":
-    validate()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scene", choices=SCENES, default="mesh")
+    validate(parser.parse_args().scene)
