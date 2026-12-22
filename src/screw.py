@@ -17,26 +17,32 @@ RESIDUAL_LIMIT = 1e-4  # m
 TURN = 2.0 * np.pi
 FULL_TURN_DEG = 360.0
 INITIAL_PHASE_LIMIT = np.deg2rad(15.0)
-ROTATION_SCALE = np.deg2rad(30.0)
-REW_ROT_MAX = 0.008  # 0.24 degrees of forward rotation per control step
-DRIVE_TORQUE_REFERENCE = 0.10  # N m, calibrated against the 105-degree policy replay
-DRIVE_REWARD_WEIGHT = 5e-5  # per finger, for a total ceiling of 1.5e-4 per step
-ENERGY_REWARD_WEIGHT = 0.01  # reward per joule of absolute finger work
-TORQUE_REWARD_WEIGHT = 3e-5  # reward per squared newton-meter
+# RL env
 MIN_EPISODE_STEPS = 1900
 EPISODE_STEPS_REFERENCE_GOAL_DEG = 60.0
 CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 105, 110, 120, 130, 150, 170, 190, 360)
 CURRICULUM_MIN_STEPS = 5120
 CURRICULUM_WINDOW = 30
 CURRICULUM_MIN_SUCCESSES = 24
+## action space
 POSITION_INCREMENT = 0.05  # rad per control step
-POSE_PENALTY_WEIGHT = 1e-5  # reward per rad squared
 POSITION_KP = 4.0
 POSITION_KD = 0.10
+## observation space
 OBSERVATION_MODES = ("base", "relative") # the available observation modes
-REWARD_MODES = ("base", "relational")
 TIP_POSITION_SCALE = 0.05  # m
 TIP_FORCE_SCALE = 3.0  # N
+
+# reward
+ROTATION_SCALE = np.deg2rad(30.0)
+REW_ROT_MAX = 0.008  # 0.24 degrees of forward rotation per control step
+DRIVE_TORQUE_REFERENCE = 0.10  # N m, calibrated against the 105-degree policy replay
+POSE_PENALTY_WEIGHT = 1e-5  # reward per rad squared
+DRIVE_REWARD_WEIGHT = 5e-5  # per finger, for a total ceiling of 1.5e-4 per step
+ENERGY_REWARD_WEIGHT = 0.01  # reward per joule of absolute finger work
+TORQUE_REWARD_WEIGHT = 3e-5  # reward per squared newton-meter
+REWARD_MODES = ("base", "relational")
+
 
 
 class ScrewEnv(gym.Env):
