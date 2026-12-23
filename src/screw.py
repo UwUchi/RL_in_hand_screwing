@@ -40,7 +40,7 @@ REW_ROT_MAX = 0.008  # 0.24 degrees of forward rotation per control step
 DRIVE_TORQUE_REFERENCE = 0.10  # N m, calibrated against the 105-degree policy replay
 POSE_PENALTY_WEIGHT = 1e-5  # reward per rad squared
 DRIVE_REWARD_WEIGHT = 5e-5  # per finger, for a total ceiling of 1.5e-4 per step
-ENERGY_REWARD_WEIGHT = 0.01  # reward per joule of absolute finger work
+ENERGY_REWARD_WEIGHT = 0.01 * 5 # reward per joule of absolute finger work
 TORQUE_REWARD_WEIGHT = 3e-5  # reward per squared newton-meter
 REWARD_MODES = ("base", "relational")
 
@@ -335,8 +335,8 @@ class ScrewEnv(gym.Env):
             # shaping[3] = DRIVE_REWARD_WEIGHT * np.tanh(drive_torques / DRIVE_TORQUE_REFERENCE).sum()
             shaping[3] = 0.0
             shaping[4] = -ENERGY_REWARD_WEIGHT * finger_energy
-            shaping[5] = -TORQUE_REWARD_WEIGHT * (finger_torque_squared_sum / physics_substeps)
-            # shaping[5] = 0.0
+            # shaping[5] = -TORQUE_REWARD_WEIGHT * (finger_torque_squared_sum / physics_substeps)
+            shaping[5] = 0.0
             reward += float(shaping.sum())
             self.reward_totals += shaping
         if success:
@@ -517,23 +517,14 @@ def main():
                 seed=args.seed,
                 device="cpu",
 
-                # learning_rate=1e-4,
                 gamma=0.999,
                 gae_lambda=0.98,
 
                 n_steps=2048,
                 batch_size=128,
-                # n_epochs=10,
-
-                # ent_coef=0.001,
-                # target_kl=0.02,
 
                 policy_kwargs={
                     "log_std_init": -0.5,
-                    # "net_arch": {
-                    #     "pi": [128, 128],
-                    #     "vf": [128, 128],
-                    # },
                 },
                 verbose=1,
             )
