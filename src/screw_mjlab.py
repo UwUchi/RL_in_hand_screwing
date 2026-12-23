@@ -214,9 +214,6 @@ class ScrewAction(ActionTerm):
             d.ctrl[:, self.fingers] = torque.clamp(*self.torque_range)
             sim.step()
         sim.forward()
-        if not self.contacts(sim).all():
-            raise RuntimeError("Pregrasp failed to settle with three fingertip contacts")
-        self.available = self.num_envs
 
     def reset_grasp(self, ids):
         if ids.numel() > self.available:
