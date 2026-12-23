@@ -3,12 +3,15 @@
 # dependencies = [
 #   "mjlab==1.3.0", "mujoco==3.8.0", "mujoco-warp==3.8.1",
 #   "warp-lang==1.12.1", "mjviser==0.0.11", "torch==2.15.0", "scipy",
+#   "gymnasium>=1.4.0", "stable-baselines3>=2.9.2",
 # ]
 # ///
 """Clockwise screw rotation. Run with uv run src/screw_mjlab.py train or play."""
 
 import argparse
 import math
+import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -308,19 +311,26 @@ def env_cfg(args):
     )
 
 
+def actor_cfg():
+    return RslRlModelCfg(
+        hidden_dims=(64, 64), activation="tanh",
+        distribution_cfg={
+            "class_name": "GaussianDistribution", "init_std": math.exp(-0.5), "std_type": "log",
+        },
+    )
+
+
 def ppo_cfg(args):
     samples = args.num_envs * args.rollout_length
     batches = max(n for n in range(1, 9) if samples % n == 0 and samples // n >= 2)
-    model = dict(hidden_dims=(64, 64), activation="tanh")
+    actor = actor_cfg()
     return RslRlOnPolicyRunnerCfg(
         seed=args.seed, num_steps_per_env=args.rollout_length,
         max_iterations=args.iterations, save_interval=args.save_interval,
         experiment_name="screw", logger="tensorboard", upload_model=False,
         obs_groups={"actor": ("actor",), "critic": ("actor",)},
-        actor=RslRlModelCfg(**model, distribution_cfg={
-            "class_name": "GaussianDistribution", "init_std": math.exp(-0.5), "std_type": "log",
-        }),
-        critic=RslRlModelCfg(**model),
+        actor=actor,
+        critic=RslRlModelCfg(hidden_dims=actor.hidden_dims, activation=actor.activation),
         algorithm=RslRlPpoAlgorithmCfg(
             gamma=0.99, lam=0.95, num_learning_epochs=5, num_mini_batches=batches,
             learning_rate=3e-4, schedule="fixed", entropy_coef=0.0, max_grad_norm=0.5,
@@ -358,21 +368,40 @@ def parse_args():
     parser.add_argument("--curriculum", action="store_true")
     parser.add_argument("--curriculum-start-deg", type=int, choices=GOALS)
     parser.add_argument("--headless", action="store_true", help="Play one episode without a viewer")
+    parser.add_argument("--backend", choices=("mujoco", "mjlab"),
+                        help="Replay with native MuJoCo CPU (single environment) or mjlab")
+    parser.add_argument("--speed", type=float, help="Native viewer playback rate (default 1.0)")
     args = parser.parse_args()
     play = args.mode == "play"
     if play and not args.checkpoint:
         parser.error("play requires --checkpoint")
     if args.num_envs is None:
         args.num_envs = 1 if play else 1024
+    if not play and (args.backend or args.speed is not None):
+        parser.error("--backend and --speed are replay options")
+    if play and not args.backend:
+        args.backend = "mujoco" if args.num_envs == 1 else "mjlab"
+    if args.backend == "mujoco" and args.num_envs != 1:
+        parser.error("Native MuJoCo replay requires --num-envs 1")
+    if args.speed is not None:
+        if args.backend != "mujoco" or args.headless:
+            parser.error("--speed requires the native MuJoCo viewer")
+        if not math.isfinite(args.speed) or args.speed <= 0:
+            parser.error("--speed must be finite and positive")
+    else:
+        args.speed = 1.0
     if min(args.num_envs, args.rollout_length, args.iterations, args.save_interval) <= 0:
         parser.error("Environment, rollout, iteration and save counts must be positive")
-    if args.num_envs * args.rollout_length < 2:
+    if args.backend != "mujoco" and args.num_envs * args.rollout_length < 2:
         parser.error("PPO requires at least two samples per rollout")
     task = {}
     if args.checkpoint:
         if args.checkpoint.suffix != ".pt" or not args.checkpoint.is_file():
             parser.error("Expected an existing .pt checkpoint")
-        task = torch.load(args.checkpoint, map_location="cpu", weights_only=False)["infos"]["screw"]
+        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        task = checkpoint["infos"]["screw"]
+        if args.backend == "mujoco":
+            args.actor_state = checkpoint["actor_state_dict"]
     args.reward_mode = args.reward_mode or task.get("reward_mode", "base")
     if args.max_episode_steps is None:
         args.max_episode_steps = task.get("max_episode_steps")
@@ -394,8 +423,91 @@ def parse_args():
     return args
 
 
+def cpu_policy(args, env):
+    """Restore just the deterministic RSL-RL actor, without constructing a runner."""
+    from rsl_rl.models import MLPModel
+    from tensordict import TensorDict
+
+    cfg = actor_cfg()
+    obs = TensorDict({"actor": torch.zeros(1, *env.observation_space.shape)}, batch_size=[1])
+    actor = MLPModel(obs, {"actor": ["actor"]}, "actor", env.action_space.shape[0],
+                     hidden_dims=cfg.hidden_dims, activation=cfg.activation,
+                     distribution_cfg=cfg.distribution_cfg)
+    actor.load_state_dict(args.actor_state)
+    return actor.eval().as_jit()
+
+
+@torch.inference_mode()
+def play_mujoco(args):
+    from mujoco.viewer import launch_passive
+    if __package__:
+        from .screw import ScrewEnv
+    else:
+        from screw import ScrewEnv
+
+    with ScrewEnv(scene="primitive", observation_mode="base", reward_mode=args.reward_mode,
+                  goal_deg=args.goal_deg, max_episode_steps=args.max_episode_steps) as env:
+        policy = cpu_policy(args, env)
+        obs, _ = env.reset(seed=args.seed)
+        dt = env.model.opt.timestep * DECIMATION
+        if args.headless:
+            session = nullcontext()
+        else:
+            # The scene's 8192px shadow map is expensive on software renderers.
+            env.model.vis.quality.shadowsize = 1024
+            session = launch_passive(env.model, env.data, show_left_ui=False, show_right_ui=False)
+        with session as viewer:
+            if viewer is not None:
+                viewer.cam.lookat[:] = env.data.xpos[env.nut_body]
+                viewer.cam.distance = 0.42
+                viewer.cam.azimuth = -130
+                viewer.cam.elevation = -20
+            started = last_frame = time.perf_counter()
+            while viewer is None or viewer.is_running():
+                action = policy(torch.from_numpy(obs).unsqueeze(0))[0].numpy()
+                obs, _, terminated, truncated, info = env.step(action)
+                done = terminated or truncated
+                elapsed = env.steps * dt
+                now = time.perf_counter()
+                if viewer is not None:
+                    delay = started + elapsed / args.speed - now
+                    # Catch up after slow syncs by skipping frames, never control steps.
+                    since_frame = now - last_frame
+                    if not done and since_frame < 0.25 and (delay < 0 or since_frame + delay < 1 / 60):
+                        continue
+                    if delay > 0:
+                        time.sleep(delay)
+                    last_frame = now = time.perf_counter()
+                elif not done:
+                    continue
+
+                angle = math.degrees(info["turn_rad"])
+                rate = elapsed / (now - started)
+                status = "SUCCESS" if terminated else "TIMEOUT" if truncated else "RUNNING"
+                if viewer is not None:
+                    viewer.set_texts((
+                        None, None, "Rotation\nProgress\nStep\nSim Time\nActual RT\nStatus",
+                        f"{angle:.2f} / {args.goal_deg:g} deg\n{100 * angle / args.goal_deg:.2f}%\n"
+                        f"{env.steps} / {env.max_episode_steps}\n{elapsed:.2f} s\n{rate:.2f}x\n{status}",
+                    ))
+                    viewer.sync(state_only=True)
+                if done:
+                    print(f"{status} | {angle:.2f} / {args.goal_deg:g} deg | "
+                          f"{env.steps} steps | {elapsed:.2f} s sim | {rate:.2f}x", flush=True)
+                    if viewer is None:
+                        return
+                    time.sleep(1)
+                    if not viewer.is_running():
+                        return
+                    obs, _ = env.reset()
+                    started = last_frame = time.perf_counter()
+
+
 def main():
     args = parse_args()
+    if args.backend == "mujoco":
+        play_mujoco(args)
+        return
     train = args.mode == "train"
     env = ManagerBasedRlEnv(env_cfg(args), device=args.device)
     try:
