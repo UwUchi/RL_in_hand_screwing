@@ -40,6 +40,27 @@ $env:UV_DEFAULT_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 uv sync
 ```
 
+## File Structure
+```mermaid
+---
+config:
+  treeView:
+    showIcons: true
+---
+treeView-beta
+    assets/
+        meshes/ ##网格文件
+        MJCF/
+            robot.xml
+            scene_screw.xml
+            scene.xml
+    src/
+    .python-version
+    pyproject.toml
+    README.md
+    uv.lock
+```
+
 ## 螺母旋拧训练
 
 在仓库根目录运行以下命令。训练入口会先复查重力、正反转和指尖加载。
