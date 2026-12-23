@@ -106,10 +106,8 @@ python -m src.replay_screw --run runs/screw_position --episodes 1 --no-viewer --
 python -m src.replay_screw --run runs/screw_position_curriculum_seed0 --goal-deg 30 --no-viewer --max-episode-steps 800
 ```
 
-回放时使用与训练相同的动作与观测模式。以 `_position` 结尾或以 `screw_position_` 开头的目录使用位置模式，其余目录使用力矩模式。目录名含 `relative` 字段时使用相对观测。自定义目录可用 `--action-mode` 和 `--observation-mode` 显式指定。
-
 回放默认按 360° 判定成功。可用 `--goal-deg` 指定顺时针目标角度。
 
-回放采用与训练相同的角度计算规则，并显示实际步数上限。复现已有模型的原始评估结果时，指定与训练一致的 `--max-episode-steps`。早期基础、相对观测和短角度课程模型使用 800 步，60° 奖励对照模型使用 1,900 步。
+回放采用与训练相同的角度计算规则，并显示实际步数上限。复现已有模型的原始评估结果时，指定与训练一致的 `--max-episode-steps`。
 
 回放使用确定性动作，默认打开 MuJoCo 窗口按 100 Hz 实时播放。`--no-viewer` 在终端打印每回合结果。
