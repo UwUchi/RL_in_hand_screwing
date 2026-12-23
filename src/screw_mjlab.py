@@ -1,0 +1,436 @@
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "mjlab==1.3.0", "mujoco==3.8.0", "mujoco-warp==3.8.1",
+#   "warp-lang==1.12.1", "mjviser==0.0.11", "torch==2.15.0", "scipy",
+# ]
+# ///
+"""Clockwise screw rotation. Run with uv run src/screw_mjlab.py train or play."""
+
+import argparse
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import mujoco
+import torch
+from mjlab.entity import EntityCfg
+from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
+from mjlab.managers.action_manager import ActionTerm, ActionTermCfg
+from mjlab.managers.curriculum_manager import CurriculumTermCfg
+from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.metrics_manager import MetricsTermCfg
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.managers.termination_manager import TerminationTermCfg
+from mjlab.rl import (
+    MjlabOnPolicyRunner, RslRlModelCfg, RslRlOnPolicyRunnerCfg,
+    RslRlPpoAlgorithmCfg, RslRlVecEnvWrapper,
+)
+from mjlab.scene import SceneCfg
+from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
+from mjlab.viewer import ViewerConfig
+
+SCENE = Path(__file__).resolve().parents[1] / "assets/MJCF/scene_screw_primitive.xml"
+GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 105, 110, 120, 130, 150, 170, 190, 360)
+DT = 0.001
+DECIMATION = 10
+ARM = [f"joint{i}" for i in range(1, 8)]
+FINGERS = [f"joint_{i}_0" for i in range(9)]
+
+
+def screw_spec():
+    spec = mujoco.MjSpec.from_file(str(SCENE))
+    spec.delete(spec.key("home"))
+    # The base observation reads physical state directly. Unnamed XML sensors
+    # cannot be registered by mjlab and no controller uses them.
+    for sensor in list(spec.sensors):
+        spec.delete(sensor)
+    model = spec.compile()
+    key = model.key("screw_pregrasp")
+    for name in ARM:
+        index = model.joint(name).qposadr[0]
+        lock = spec.equality("lock_" + name)
+        lock.data[0] = key.qpos[index] - model.qpos0[index]
+        lock.active = True
+    return spec
+
+
+@dataclass(kw_only=True)
+class ScrewActionCfg(ActionTermCfg):
+    goal_deg: float
+    max_steps: int | None
+    curriculum: bool
+    relational: bool
+
+    def build(self, env):
+        return ScrewAction(self, env)
+
+
+class ScrewAction(ActionTerm):
+    action_dim = 9
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        model = env.sim.mj_model
+        prefix = cfg.entity_name + "/"
+
+        def tensor(x, dtype=torch.float32):
+            return torch.as_tensor(x, dtype=dtype, device=self.device)
+
+        def joints(names):
+            return [model.joint(prefix + name).id for name in names]
+
+        arm, fingers = joints(ARM), joints(FINGERS)
+        self.arm_dof = tensor(model.jnt_dofadr[arm], torch.long)
+        self.finger_dof = tensor(model.jnt_dofadr[fingers], torch.long)
+        self.finger_pos = tensor(model.jnt_qposadr[fingers], torch.long)
+        self.finger_joints = tensor(fingers, torch.long)
+        self.limits = tensor(model.jnt_range[fingers]).T
+        self.slide, self.hinge = model.jnt_qposadr[joints(["nut_slide", "nut_hinge"])].tolist()
+        self.pitch = float(model.equality(prefix + "nut_screw").data[1])
+        self.nut = model.body(prefix + "nut").id
+        self.tips = tensor([model.geom(prefix + f"tip_{i}_collision").id
+                            for i in range(1, 4)], torch.long)
+        self.nut_geom = tensor((model.geom_bodyid == self.nut) &
+                               ((model.geom_contype | model.geom_conaffinity) != 0), torch.bool)
+        self.arm = tensor([model.actuator(prefix + n).id for n in ARM], torch.long)
+        self.fingers = tensor([model.actuator(prefix + n).id for n in FINGERS], torch.long)
+        ctrl_range = tensor(model.actuator_ctrlrange)
+        self.arm_range = ctrl_range[self.arm].T
+        self.torque_range = ctrl_range[self.fingers].T
+        self.gain = tensor(model.actuator_gainprm[:, 0])[self.arm]
+        self.q0 = tensor(model.key("init_state").qpos)
+        self.ctrl0 = tensor(model.key("init_state").ctrl)
+        self.blend = -math.expm1(-DT / 0.05)
+
+        self._raw = torch.zeros(self.num_envs, 9, device=self.device)
+        self.target = torch.zeros_like(self._raw)
+        self.start_pos = torch.zeros_like(self._raw)
+        self.offset = torch.zeros_like(self._raw)
+        self.start_angle = torch.zeros(self.num_envs, device=self.device)
+        self.previous = torch.zeros_like(self.start_angle)
+        self.energy = torch.zeros_like(self.start_angle)
+        self.goal = torch.zeros_like(self.start_angle)
+        self.limit = torch.zeros_like(self.goal, dtype=torch.long)
+        goals = GOALS if cfg.curriculum else [cfg.goal_deg]
+        self.stages = tensor(goals)
+        self.stage_limits = tensor([
+            cfg.max_steps or math.ceil(1900 * max(1, deg / 60)) for deg in goals
+        ], torch.long)
+        self.stage_angles = torch.deg2rad(self.stages)
+        self.stage = tensor(GOALS.index(cfg.goal_deg) if cfg.curriculum else 0, torch.long)
+        self.stage_steps = tensor(0, torch.long)
+        self.recent = tensor([], torch.bool)
+        # Generate independent settled states in batches, consuming each only once.
+        self.preload = Simulation(self.num_envs, env.cfg.sim, model, self.device)
+        self.available = 0
+
+    @property
+    def raw_action(self):
+        return self._raw
+
+    def contacts(self, sim):
+        data = sim.data
+        contact = data.contact
+        pair = contact.geom.long().clamp(0, self.nut_geom.numel() - 1)
+        a, b = pair.unbind(-1)
+        valid = torch.arange(a.numel(), device=self.device) < data.nacon[0]
+        tip = torch.where(self.nut_geom[a], b, torch.where(self.nut_geom[b], a, -1))
+        hits = (tip[:, None] == self.tips) & valid[:, None]
+        counts = torch.zeros(self.num_envs, 3, device=self.device)
+        counts.index_add_(0, contact.worldid.long().clamp(0, self.num_envs - 1), hits.float())
+        return counts > 0
+
+    def hold_arm(self, data):
+        target = self.ctrl0[self.arm] + data.qfrc_bias[:, self.arm_dof] / self.gain
+        data.ctrl[:, self.arm] = target.clamp(*self.arm_range)
+
+    def settle(self):
+        sim = self.preload
+        sim.reset()
+        d = sim.data
+        d.qpos[:] = self.q0
+        d.ctrl[:] = self.ctrl0
+        phase = torch.empty_like(self.goal).uniform_(-math.pi / 12, math.pi / 12)
+        d.qpos[:, self.hinge] += phase
+        d.qpos[:, self.slide] += self.pitch * phase
+        for _ in range(100):
+            sim.forward()
+            self.hold_arm(d)
+            tips = d.geom_xpos[:, self.tips]
+            radial = tips - d.xpos[:, self.nut, None]
+            radial[..., 2] = 0
+            force = -3 * torch.nn.functional.normalize(radial, dim=-1)
+            # Three serial hinge joints per tip. Jp_i = axis_i x (tip - anchor_i).
+            lever = tips.repeat_interleave(3, dim=1) - d.xanchor[:, self.finger_joints]
+            jac = torch.linalg.cross(d.xaxis[:, self.finger_joints], lever)
+            torque = d.qfrc_bias[:, self.finger_dof] - 0.1 * d.qvel[:, self.finger_dof]
+            torque += (jac * force.repeat_interleave(3, dim=1)).sum(-1)
+            d.ctrl[:, self.fingers] = torque.clamp(*self.torque_range)
+            sim.step()
+        sim.forward()
+        if not self.contacts(sim).all():
+            raise RuntimeError("Pregrasp failed to settle with three fingertip contacts")
+        self.available = self.num_envs
+
+    def reset_grasp(self, ids):
+        if ids.numel() > self.available:
+            self.settle()
+        self.available -= ids.numel()
+        batch = slice(self.available, self.available + ids.numel())
+        d = self._env.sim.data
+        for name in ("qpos", "qvel", "ctrl", "qacc_warmstart", "time"):
+            getattr(d, name)[ids] = getattr(self.preload.data, name)[batch]
+        self.start_angle[ids] = d.qpos[ids, self.hinge]
+        self.start_pos[ids] = d.qpos[ids[:, None], self.finger_pos]
+        self.offset[ids] = d.ctrl[ids[:, None], self.fingers] + 0.1 * d.qvel[ids[:, None], self.finger_dof]
+        self._raw[ids] = 0
+        self.goal[ids] = self.stage_angles[self.stage]
+        self.limit[ids] = self.stage_limits[self.stage]
+
+    def process_actions(self, actions):
+        self._raw.copy_(actions)
+        d = self._env.sim.data
+        self.previous.copy_(d.qpos[:, self.hinge])
+        self.target = (d.qpos[:, self.finger_pos] + 0.05 * actions.clamp(-1, 1)).clamp(*self.limits)
+        self.energy.zero_()
+        if self.cfg.curriculum:
+            current = self.stage_angles.gather(0, self.stage.view(1))
+            self.stage_steps += (self.goal == current).sum()
+
+    def apply_actions(self):
+        sim = self._env.sim
+        sim.forward()
+        d = sim.data
+        self.hold_arm(d)
+        torque = self.offset + 4 * (self.target - d.qpos[:, self.finger_pos])
+        torque -= 0.1 * d.qvel[:, self.finger_dof]
+        ctrl = d.ctrl[:, self.fingers]
+        d.ctrl[:, self.fingers] = torch.lerp(ctrl, torque.clamp(*self.torque_range), self.blend)
+
+
+def screw(env) -> ScrewAction:
+    return env.action_manager.get_term("screw")
+
+
+def reset_grasp(env, env_ids):
+    screw(env).reset_grasp(env_ids)
+
+
+def observation(env):
+    s, d = screw(env), env.sim.data
+    return torch.cat((d.qpos[:], d.qvel[:], s.contacts(env.sim).float(),
+                      d.ctrl[:, s.fingers] / s.torque_range[1]), dim=-1)
+
+
+def turn(env):
+    s = screw(env)
+    return s.start_angle - env.sim.data.qpos[:, s.hinge]
+
+
+def success(env):
+    return turn(env) >= screw(env).goal
+
+
+def timeout(env):
+    return (env.episode_length_buf >= screw(env).limit) & ~success(env)
+
+
+def rotation(env):
+    s = screw(env)
+    return ((s.previous - env.sim.data.qpos[:, s.hinge]) / math.radians(30)).clamp_max(0.008)
+
+
+def pose_error(env):
+    s = screw(env)
+    return (env.sim.data.qpos[:, s.finger_pos] - s.start_pos).square().sum(1)
+
+
+def power(env):
+    s, d = screw(env), env.sim.data
+    watts = (d.qfrc_actuator[:, s.finger_dof] * d.qvel[:, s.finger_dof]).abs().sum(1)
+    s.energy += watts * DT
+    return watts
+
+
+def advance_stage(env, env_ids):
+    s = screw(env)
+    current = s.stage_angles[s.stage]
+    finished = (env.episode_length_buf[env_ids] > 0) & (s.goal[env_ids] == current)
+    results = success(env)[env_ids][finished]
+    if results.numel():
+        s.recent = torch.cat((s.recent, results))[-30:]
+        if (s.recent.numel() == 30 and s.stage_steps >= 5120 and
+                s.recent.sum() >= 24 and s.stage < len(GOALS) - 1):
+            s.stage += 1
+            s.stage_steps.zero_()
+            s.recent = s.recent[:0]
+    return s.stages[s.stage]
+
+
+def env_cfg(args):
+    relational = args.reward_mode == "relational"
+    rewards = {
+        "rotation": RewardTermCfg(func=rotation, weight=1.0),
+        "success": RewardTermCfg(func=lambda env: success(env).float(), weight=1.0),
+    }
+    metrics = {
+        "turn_rad": MetricsTermCfg(func=turn, reduce="last"),
+        "success": MetricsTermCfg(func=lambda env: success(env).float(), reduce="last"),
+    }
+    if relational:
+        metrics["power"] = MetricsTermCfg(func=power, per_substep=True)
+        rewards["pose"] = RewardTermCfg(func=pose_error, weight=-1e-5)
+        rewards["energy"] = RewardTermCfg(func=lambda env: screw(env).energy, weight=-0.05)
+
+    limit = args.max_episode_steps or math.ceil(1900 * max(1, args.goal_deg / 60))
+    if args.curriculum and not args.max_episode_steps:
+        limit = 11400
+    entity = EntityCfg(spec_fn=screw_spec, init_state=EntityCfg.InitialStateCfg(joint_pos=None))
+    return ManagerBasedRlEnvCfg(
+        seed=args.seed, decimation=DECIMATION, episode_length_s=limit * DT * DECIMATION,
+        scene=SceneCfg(num_envs=args.num_envs, entities={"task": entity}),
+        viewer=ViewerConfig(origin_type=ViewerConfig.OriginType.WORLD,
+                            lookat=(0.5, 0.0, 0.18), distance=0.42,
+                            elevation=-20.0, azimuth=-130.0),
+        sim=SimulationCfg(mujoco=MujocoCfg(timestep=DT, integrator="implicitfast",
+                                           cone="elliptic", impratio=10.0)),
+        actions={"screw": ScrewActionCfg(entity_name="task", goal_deg=args.goal_deg,
+                                         max_steps=args.max_episode_steps,
+                                         curriculum=args.curriculum, relational=relational)},
+        events={"pregrasp": EventTermCfg(func=reset_grasp, mode="reset")},
+        observations={"actor": ObservationGroupCfg(terms={"base": ObservationTermCfg(func=observation)})},
+        rewards=rewards, metrics=metrics, scale_rewards_by_dt=False,
+        terminations={"success": TerminationTermCfg(func=success),
+                      "timeout": TerminationTermCfg(func=timeout, time_out=True)},
+        curriculum={"goal_deg": CurriculumTermCfg(func=advance_stage)} if args.curriculum else {},
+    )
+
+
+def ppo_cfg(args):
+    samples = args.num_envs * args.rollout_length
+    batches = max(n for n in range(1, 9) if samples % n == 0 and samples // n >= 2)
+    model = dict(hidden_dims=(64, 64), activation="tanh")
+    return RslRlOnPolicyRunnerCfg(
+        seed=args.seed, num_steps_per_env=args.rollout_length,
+        max_iterations=args.iterations, save_interval=args.save_interval,
+        experiment_name="screw", logger="tensorboard", upload_model=False,
+        obs_groups={"actor": ("actor",), "critic": ("actor",)},
+        actor=RslRlModelCfg(**model, distribution_cfg={
+            "class_name": "GaussianDistribution", "init_std": math.exp(-0.5), "std_type": "log",
+        }),
+        critic=RslRlModelCfg(**model),
+        algorithm=RslRlPpoAlgorithmCfg(
+            gamma=0.99, lam=0.95, num_learning_epochs=5, num_mini_batches=batches,
+            learning_rate=3e-4, schedule="fixed", entropy_coef=0.0, max_grad_norm=0.5,
+            value_loss_coef=0.5, use_clipped_value_loss=False, clip_param=0.2,
+            normalize_advantage_per_mini_batch=True,
+        ),
+    )
+
+
+class ScrewRunner(MjlabOnPolicyRunner):
+    """Include the shared curriculum in every periodic and final checkpoint."""
+
+    def save(self, path, infos=None):
+        s = screw(self.env.unwrapped)
+        task = dict(goal_deg=s.stages[s.stage].item(), curriculum=s.cfg.curriculum,
+                    reward_mode="relational" if s.cfg.relational else "base",
+                    max_episode_steps=s.cfg.max_steps, stage_steps=s.stage_steps, recent=s.recent)
+        super().save(path, {**(infos or {}), "screw": task})
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("train", "play"))
+    parser.add_argument("--num-envs", type=int)
+    parser.add_argument("--rollout-length", type=int, default=64)
+    parser.add_argument("--iterations", type=int, default=1000, help="Additional PPO iterations")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--output", type=Path, default=Path("runs/screw_mjlab"))
+    parser.add_argument("--save-interval", type=int, default=50)
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--reward-mode", choices=("base", "relational"))
+    parser.add_argument("--max-episode-steps", type=int)
+    parser.add_argument("--goal-deg", type=float)
+    parser.add_argument("--curriculum", action="store_true")
+    parser.add_argument("--curriculum-start-deg", type=int, choices=GOALS)
+    parser.add_argument("--headless", action="store_true", help="Play one episode without a viewer")
+    args = parser.parse_args()
+    play = args.mode == "play"
+    if play and not args.checkpoint:
+        parser.error("play requires --checkpoint")
+    if args.num_envs is None:
+        args.num_envs = 1 if play else 1024
+    if min(args.num_envs, args.rollout_length, args.iterations, args.save_interval) <= 0:
+        parser.error("Environment, rollout, iteration and save counts must be positive")
+    if args.num_envs * args.rollout_length < 2:
+        parser.error("PPO requires at least two samples per rollout")
+    task = {}
+    if args.checkpoint:
+        if args.checkpoint.suffix != ".pt" or not args.checkpoint.is_file():
+            parser.error("Expected an existing .pt checkpoint")
+        task = torch.load(args.checkpoint, map_location="cpu", weights_only=False)["infos"]["screw"]
+    args.reward_mode = args.reward_mode or task.get("reward_mode", "base")
+    if args.max_episode_steps is None:
+        args.max_episode_steps = task.get("max_episode_steps")
+    if args.max_episode_steps is not None and args.max_episode_steps <= 0:
+        parser.error("--max-episode-steps must be positive")
+    if play and args.curriculum:
+        parser.error("Use --goal-deg to select a fixed replay goal")
+    args.curriculum = not play and (args.curriculum or task.get("curriculum", False))
+    if args.curriculum_start_deg and not args.curriculum:
+        parser.error("--curriculum-start-deg requires --curriculum")
+    if args.curriculum:
+        if args.goal_deg is not None:
+            parser.error("Use --curriculum-start-deg to choose a curriculum stage")
+        args.goal_deg = args.curriculum_start_deg or (task["goal_deg"] if task.get("curriculum") else GOALS[0])
+    elif args.goal_deg is None:
+        args.goal_deg = task.get("goal_deg", 360)
+    if not math.isfinite(args.goal_deg) or args.goal_deg <= 0:
+        parser.error("Goal must be finite and positive")
+    return args
+
+
+def main():
+    args = parse_args()
+    train = args.mode == "train"
+    env = ManagerBasedRlEnv(env_cfg(args), device=args.device)
+    try:
+        vec = RslRlVecEnvWrapper(env)
+        runner = ScrewRunner(vec, asdict(ppo_cfg(args)), str(args.output) if train else None,
+                             device=args.device)
+        if args.checkpoint:
+            task = runner.load(str(args.checkpoint), map_location=args.device)["screw"]
+            # RSL-RL stores the zero-based index of the last completed update.
+            runner.current_learning_iteration += 1
+            if args.curriculum and task["curriculum"] and not args.curriculum_start_deg:
+                s = screw(env)
+                s.stage_steps.copy_(task["stage_steps"])
+                s.recent = task["recent"].to(env.device)
+        if train:
+            runner.learn(num_learning_iterations=args.iterations)
+            return
+
+        policy = runner.get_inference_policy(device=args.device)
+        if not args.headless:
+            from mjlab.viewer import NativeMujocoViewer
+            NativeMujocoViewer(vec, policy).run()
+            return
+        with torch.inference_mode():
+            obs = vec.get_observations()
+            done = torch.zeros(args.num_envs, dtype=torch.bool, device=args.device)
+            won = torch.zeros_like(done)
+            while not done.all():
+                obs, _, ends, _ = vec.step(policy(obs))
+                won |= ~done & env.reset_terminated
+                done |= ends.bool()
+            print(f"Success: {won.sum().item()}/{args.num_envs} at {args.goal_deg:g} degrees")
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()
