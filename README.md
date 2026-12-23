@@ -41,24 +41,18 @@ uv sync
 ```
 
 ## File Structure
-```mermaid
----
-config:
-  treeView:
-    showIcons: true
----
-treeView-beta
-    assets/
-        meshes/ ##网格文件
-        MJCF/
-            robot.xml
-            scene_screw.xml
-            scene.xml
-    src/
-    .python-version
-    pyproject.toml
-    README.md
-    uv.lock
+```text
+assets/
+    meshes/ ##网格文件
+    MJCF/
+        robot.xml
+        scene_screw.xml
+        scene.xml
+src/
+.python-version
+pyproject.toml
+README.md
+uv.lock
 ```
 
 ## 螺母旋拧训练
@@ -96,6 +90,27 @@ uv run src/screw_mjlab.py play --checkpoint runs/screw_mjlab/<run>/model_<iter>.
 ```
 
 首次运行会自动构建脚本环境并下载依赖。`play` 如需无窗口回放可加 `--headless`。
+
+### 预抓握姿态
+
+新训练默认使用 `--grasp-pose random`。每个环境在重置时独立、等概率选择下表中的一个姿态，再随机化螺母相位（±15°）。回合内机械臂锁定，策略只控制九个手指关节。预紧 100 个物理步后若未建立三指接触，保留所选姿态，最多重新采样 5 次螺母相位。
+
+| `--grasp-pose` | MJCF 关键帧 | 相对原姿态的变化 |
+|---|---|---|
+| `default` | `screw_pregrasp` | 原始姿态 |
+| `left` | `screw_tilt_left` | 以螺母中心为支点，绕世界 X 轴旋转 +3° |
+| `right` | `screw_tilt_right` | 绕同一轴旋转 −3° |
+
+续训和回放默认继承 checkpoint 的姿态设置，旧 checkpoint 默认使用 `default`。可显式指定姿态覆盖该设置。单环境默认用原生 MuJoCo 回放，也可指定 `--backend mjlab`。
+
+```bash
+uv run src/screw_mjlab.py train --grasp-pose default --output runs/screw_fixed
+uv run src/screw_mjlab.py train --grasp-pose random --output runs/screw_random
+uv run src/screw_mjlab.py play --checkpoint runs/screw_random/model_999.pt --grasp-pose left
+uv run src/screw_mjlab.py play --checkpoint runs/screw_random/model_999.pt --grasp-pose right
+```
+
+用相同的种子、目标角度和训练步数对比两组策略，分别固定三个姿态回放，观察换指时的抖动、接触和旋拧进度。`uv run python src/generate_grasps.py --degrees 3` 可从原始关键帧重新计算并打印两个倾斜姿态的 XML，保留手指初始关节角。
 
 ## 回放
 

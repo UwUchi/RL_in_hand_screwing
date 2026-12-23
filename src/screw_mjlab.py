@@ -34,6 +34,11 @@ from mjlab.scene import SceneCfg
 from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.viewer import ViewerConfig
 
+if __package__:
+    from .grasp_poses import GRASP_KEYS, MAX_RETRIES
+else:
+    from grasp_poses import GRASP_KEYS, MAX_RETRIES
+
 SCENE = Path(__file__).resolve().parents[1] / "assets/MJCF/scene_screw_primitive.xml"
 GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 105, 110, 120, 130, 150, 170, 190, 360)
 DT = 0.001
@@ -44,7 +49,10 @@ FINGERS = [f"joint_{i}_0" for i in range(9)]
 
 def screw_spec():
     spec = mujoco.MjSpec.from_file(str(SCENE))
-    spec.delete(spec.key("home"))
+    # mjlab merges just one key per entity. Other poses are loaded separately.
+    for key in list(spec.keys):
+        if key.name != GRASP_KEYS["default"]:
+            spec.delete(key)
     # The base observation reads physical state directly. Unnamed XML sensors
     # cannot be registered by mjlab and no controller uses them.
     for sensor in list(spec.sensors):
@@ -65,6 +73,7 @@ class ScrewActionCfg(ActionTermCfg):
     max_steps: int | None
     curriculum: bool
     relational: bool
+    grasp_pose: str
 
     def build(self, env):
         return ScrewAction(self, env)
@@ -103,8 +112,16 @@ class ScrewAction(ActionTerm):
         self.arm_range = ctrl_range[self.arm].T
         self.torque_range = ctrl_range[self.fingers].T
         self.gain = tensor(model.actuator_gainprm[:, 0])[self.arm]
-        self.q0 = tensor(model.key("init_state").qpos)
-        self.ctrl0 = tensor(model.key("init_state").ctrl)
+        # The scene contains a single entity, with the same joint and actuator order.
+        spec = mujoco.MjSpec.from_file(str(SCENE))
+        keys = [spec.key(name) for name in GRASP_KEYS.values()]
+        self.q0 = tensor([list(key.qpos) for key in keys])
+        self.ctrl0 = tensor([list(key.ctrl) for key in keys])
+        self.locks = tensor([model.equality(prefix + "lock_" + n).id for n in ARM], torch.long)
+        self.lock_targets = (self.q0 - tensor(model.qpos0))[:, model.jnt_qposadr[arm]]
+        self.arm_targets = self.ctrl0[:, self.arm]
+        self.pose = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
+        self.preload_pose = torch.empty_like(self.pose)
         self.blend = -math.expm1(-DT / 0.05)
 
         self._raw = torch.zeros(self.num_envs, 9, device=self.device)
@@ -127,6 +144,8 @@ class ScrewAction(ActionTerm):
         self.recent = tensor([], torch.bool)
         # Generate independent settled states in batches, consuming each only once.
         self.preload = Simulation(self.num_envs, env.cfg.sim, model, self.device)
+        for sim in (env.sim, self.preload):
+            sim.expand_model_fields(("eq_data",))
         self.available = 0
 
     @property
@@ -145,22 +164,44 @@ class ScrewAction(ActionTerm):
         counts.index_add_(0, contact.worldid.long().clamp(0, self.num_envs - 1), hits.float())
         return counts > 0
 
-    def hold_arm(self, data):
-        target = self.ctrl0[self.arm] + data.qfrc_bias[:, self.arm_dof] / self.gain
+    def hold_arm(self, data, pose):
+        target = self.arm_targets[pose] + data.qfrc_bias[:, self.arm_dof] / self.gain
         data.ctrl[:, self.arm] = target.clamp(*self.arm_range)
 
     def settle(self):
+        if self.cfg.grasp_pose == "random":
+            self.preload_pose.random_(len(GRASP_KEYS))
+        else:
+            self.preload_pose.fill_(tuple(GRASP_KEYS).index(self.cfg.grasp_pose))
+        sim = self.preload
+        sim.model.eq_data[:, self.locks, 0] = self.lock_targets[self.preload_pose]
+        phase = torch.empty_like(self.goal).uniform_(-math.pi / 12, math.pi / 12)
+        for attempt in range(MAX_RETRIES + 1):
+            self._settle_batch(phase)
+            contacts = self.contacts(sim)
+            failed = ~contacts.all(dim=1)
+            if not failed.any():
+                self.available = self.num_envs
+                return
+            if attempt == MAX_RETRIES:
+                idx = failed.nonzero()[0, 0]
+                pose = tuple(GRASP_KEYS)[self.preload_pose[idx].item()]
+                raise RuntimeError(f"Pregrasp {pose} failed after {attempt} retries: "
+                                   f"contacts={contacts[idx].tolist()}")
+            # Replay identical inputs for successful worlds in the batched simulator.
+            phase[failed] = torch.empty_like(phase[failed]).uniform_(-math.pi / 12, math.pi / 12)
+
+    def _settle_batch(self, phase):
         sim = self.preload
         sim.reset()
         d = sim.data
-        d.qpos[:] = self.q0
-        d.ctrl[:] = self.ctrl0
-        phase = torch.empty_like(self.goal).uniform_(-math.pi / 12, math.pi / 12)
+        d.qpos[:] = self.q0[self.preload_pose]
+        d.ctrl[:] = self.ctrl0[self.preload_pose]
         d.qpos[:, self.hinge] += phase
         d.qpos[:, self.slide] += self.pitch * phase
         for _ in range(100):
             sim.forward()
-            self.hold_arm(d)
+            self.hold_arm(d, self.preload_pose)
             tips = d.geom_xpos[:, self.tips]
             radial = tips - d.xpos[:, self.nut, None]
             radial[..., 2] = 0
@@ -183,6 +224,8 @@ class ScrewAction(ActionTerm):
         self.available -= ids.numel()
         batch = slice(self.available, self.available + ids.numel())
         d = self._env.sim.data
+        self.pose[ids] = self.preload_pose[batch]
+        self._env.sim.model.eq_data[ids[:, None], self.locks, 0] = self.lock_targets[self.pose[ids]]
         for name in ("qpos", "qvel", "ctrl", "qacc_warmstart", "time"):
             getattr(d, name)[ids] = getattr(self.preload.data, name)[batch]
         self.start_angle[ids] = d.qpos[ids, self.hinge]
@@ -206,7 +249,7 @@ class ScrewAction(ActionTerm):
         sim = self._env.sim
         sim.forward()
         d = sim.data
-        self.hold_arm(d)
+        self.hold_arm(d, self.pose)
         torque = self.offset + 4 * (self.target - d.qpos[:, self.finger_pos])
         torque -= 0.1 * d.qvel[:, self.finger_dof]
         ctrl = d.ctrl[:, self.fingers]
@@ -300,7 +343,7 @@ def env_cfg(args):
         sim=SimulationCfg(mujoco=MujocoCfg(timestep=DT, integrator="implicitfast",
                                            cone="elliptic", impratio=10.0)),
         actions={"screw": ScrewActionCfg(entity_name="task", goal_deg=args.goal_deg,
-                                         max_steps=args.max_episode_steps,
+                                         max_steps=args.max_episode_steps, grasp_pose=args.grasp_pose,
                                          curriculum=args.curriculum, relational=relational)},
         events={"pregrasp": EventTermCfg(func=reset_grasp, mode="reset")},
         observations={"actor": ObservationGroupCfg(terms={"base": ObservationTermCfg(func=observation)})},
@@ -347,7 +390,7 @@ class ScrewRunner(MjlabOnPolicyRunner):
         s = screw(self.env.unwrapped)
         task = dict(goal_deg=s.stages[s.stage].item(), curriculum=s.cfg.curriculum,
                     reward_mode="relational" if s.cfg.relational else "base",
-                    max_episode_steps=s.cfg.max_steps, stage_steps=s.stage_steps, recent=s.recent)
+                    grasp_pose=s.cfg.grasp_pose, max_episode_steps=s.cfg.max_steps, stage_steps=s.stage_steps, recent=s.recent)
         super().save(path, {**(infos or {}), "screw": task})
 
 
@@ -362,6 +405,8 @@ def parse_args():
     parser.add_argument("--output", type=Path, default=Path("runs/screw_mjlab"))
     parser.add_argument("--save-interval", type=int, default=50)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--grasp-pose", choices=("random", *GRASP_KEYS),
+                        help="Initial grasp (default: random for new training, saved pose for checkpoints)")
     parser.add_argument("--reward-mode", choices=("base", "relational"))
     parser.add_argument("--max-episode-steps", type=int)
     parser.add_argument("--goal-deg", type=float)
@@ -402,6 +447,7 @@ def parse_args():
         task = checkpoint["infos"]["screw"]
         if args.backend == "mujoco":
             args.actor_state = checkpoint["actor_state_dict"]
+    args.grasp_pose = args.grasp_pose or (task.get("grasp_pose", "default") if args.checkpoint else "random")
     args.reward_mode = args.reward_mode or task.get("reward_mode", "base")
     if args.max_episode_steps is None:
         args.max_episode_steps = task.get("max_episode_steps")
@@ -445,7 +491,7 @@ def play_mujoco(args):
     else:
         from screw import ScrewEnv
 
-    with ScrewEnv(scene="primitive", observation_mode="base", reward_mode=args.reward_mode,
+    with ScrewEnv(scene="primitive", grasp_pose=args.grasp_pose, observation_mode="base", reward_mode=args.reward_mode,
                   goal_deg=args.goal_deg, max_episode_steps=args.max_episode_steps) as env:
         policy = cpu_policy(args, env)
         obs, _ = env.reset(seed=args.seed)

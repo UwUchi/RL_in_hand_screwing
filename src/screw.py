@@ -12,6 +12,11 @@ import numpy as np
 from stable_baselines3.common.callbacks import BaseCallback
 
 
+if __package__:
+    from .grasp_poses import GRASP_KEYS, MAX_RETRIES
+else:
+    from grasp_poses import GRASP_KEYS, MAX_RETRIES
+
 SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.xml"
 SCENES = {"mesh": SCENE, "primitive": SCENE.with_name("scene_screw_primitive.xml")}
 RESIDUAL_LIMIT = 1e-4  # m
@@ -21,7 +26,7 @@ INITIAL_PHASE_LIMIT = np.deg2rad(15.0)
 # RL env
 MIN_EPISODE_STEPS = 1900
 EPISODE_STEPS_REFERENCE_GOAL_DEG = 60.0
-CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 105, 110, 120, 130, 150, 170, 190, 360)
+CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 360)
 CURRICULUM_MIN_STEPS = 5120
 CURRICULUM_WINDOW = 30
 CURRICULUM_MIN_SUCCESSES = 24
@@ -50,7 +55,7 @@ class ScrewEnv(gym.Env):
     """Hold the arm at the pregrasp pose and control nine finger joints."""
 
     def __init__(self, observation_mode="base", goal_deg=FULL_TURN_DEG,
-                 *, max_episode_steps=None, reward_mode="base", scene="mesh"):
+                 *, max_episode_steps=None, reward_mode="base", scene="mesh", grasp_pose="default"):
         super().__init__()
         if observation_mode not in OBSERVATION_MODES:
             raise ValueError(f"Unknown observation mode: {observation_mode}")
@@ -103,11 +108,12 @@ class ScrewEnv(gym.Env):
                 and model.geom_dataid[geom] == tip_mesh
             ]
         self.pitch_coefficient = model.eq_data[model.equality("nut_screw").id, 1]
-        self.pregrasp = model.key("screw_pregrasp")
+        if grasp_pose not in ("random", *GRASP_KEYS) or (scene != "primitive" and grasp_pose != "default"):
+            raise ValueError(f"Unsupported grasp pose {grasp_pose} for {scene}")
+        self.grasp_pose = grasp_pose
         self.arm_locks = [model.equality(f"lock_{name}").id for name in arm_names]
-        arm_qpos = [joint.qposadr[0] for joint in arm_joints]
-        # Single-joint equalities express their target relative to qpos0.
-        model.eq_data[self.arm_locks, 0] = self.pregrasp.qpos[arm_qpos] - model.qpos0[arm_qpos]
+        self.arm_qpos = [joint.qposadr[0] for joint in arm_joints]
+        self._select_grasp("default" if grasp_pose == "random" else grasp_pose)
         self.finger_torque_limits = model.actuator_ctrlrange[self.fingers].T
         self.torque_limit = self.finger_torque_limits[1]
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(9,), dtype=np.float32)
@@ -229,16 +235,14 @@ class ScrewEnv(gym.Env):
             ))
         return np.concatenate(features).astype(np.float32)
 
-    def reset(self, *, seed=None, options=None):
-        super().reset(seed=seed)
-        self.goal_deg = self.next_goal_deg
-        self.max_episode_steps = self._fixed_max_episode_steps
-        if self.max_episode_steps is None:
-            self.max_episode_steps = ceil(
-                MIN_EPISODE_STEPS * max(1.0, self.goal_deg / EPISODE_STEPS_REFERENCE_GOAL_DEG)
-            )
-        self.goal_rad = np.deg2rad(self.goal_deg)
-        self.expected_travel = self.pitch_coefficient * self.goal_rad
+    def _select_grasp(self, pose):
+        model = self.model
+        self.pregrasp = model.key(GRASP_KEYS[pose])
+        model.eq_data[self.arm_locks, 0] = (
+            self.pregrasp.qpos[self.arm_qpos] - model.qpos0[self.arm_qpos]
+        )
+
+    def _settle_grasp(self):
         model, data = self.model, self.data
         # Keyframe reset preserves externally applied forces from the previous run.
         mujoco.mj_resetData(model, data)
@@ -255,8 +259,29 @@ class ScrewEnv(gym.Env):
             mujoco.mj_step(model, data)
             max_residual = max(max_residual, abs(self.residual()))
         mujoco.mj_forward(model, data)
-        if not self.tip_contacts().all() or max_residual > RESIDUAL_LIMIT:
-            raise RuntimeError("The screw pregrasp failed to settle with three fingertip contacts.")
+        return max_residual
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        self.goal_deg = self.next_goal_deg
+        self.max_episode_steps = self._fixed_max_episode_steps
+        if self.max_episode_steps is None:
+            self.max_episode_steps = ceil(
+                MIN_EPISODE_STEPS * max(1.0, self.goal_deg / EPISODE_STEPS_REFERENCE_GOAL_DEG)
+            )
+        self.goal_rad = np.deg2rad(self.goal_deg)
+        self.expected_travel = self.pitch_coefficient * self.goal_rad
+        model, data = self.model, self.data
+        if self.grasp_pose == "random":
+            self._select_grasp(self.np_random.choice(tuple(GRASP_KEYS)))
+        for self.grasp_retries in range(MAX_RETRIES + 1):
+            max_residual = self._settle_grasp()
+            contacts = self.tip_contacts()
+            if contacts.all() and max_residual <= RESIDUAL_LIMIT:
+                break
+        else:
+            raise RuntimeError(f"{self.pregrasp.name} failed after {MAX_RETRIES} retries: "
+                               f"contacts={contacts}, residual={max_residual}")
         self.start_angle = float(data.qpos[self.hinge])
         self.start_slide = float(data.qpos[self.slide])
         self.start_finger_position = data.qpos[self.finger_qpos].copy()
