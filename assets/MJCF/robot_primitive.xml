@@ -105,7 +105,7 @@
                     <body name="hand_palm" pos="0.0005 0 0.2162">
                       <inertial pos="7.5651e-07 0.00955138 -0.046199" mass="0.4154" diaginertia="0.00050342 0.00046345 0.00038019" />
                       <geom type="mesh" mesh="body" pos="0 0.006 -0.0472" quat="0.500398 0.5 -0.499602 -0.5" material="black" class="hand_visual" />
-                      <geom class="primitive_collision" type="box" pos="0 .00955 -.0462" size=".032 .034 .041" />
+                      <geom class="primitive_collision" type="box" pos="0 .00955 -.0462" size=".032 .034 .04803" />
                       <body name="link_0_0" pos="0.0225 0.019447 0.006263" quat="1 0 0 0">
                         <joint name="joint_0_0" pos="0 0 0" axis="0 0 1" range="-1.65 0.1" damping="0.05" frictionloss="0.002" armature="0.0025" />
                         <inertial pos="0.000533397 0.0224065 -0.0202979" mass="0.04374" diaginertia="2.9377e-05 2.2097e-05 2.1426e-05" />

@@ -14,8 +14,10 @@ from stable_baselines3.common.callbacks import BaseCallback
 
 if __package__:
     from .grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
+    from .self_collision import PAIR_NAMES, hand_geometry, update_timers
 else:
     from grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
+    from self_collision import PAIR_NAMES, hand_geometry, update_timers
 
 SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.xml"
 SCENES = {"mesh": SCENE, "primitive": SCENE.with_name("scene_screw_primitive.xml")}
@@ -89,15 +91,10 @@ class ScrewEnv(gym.Env):
             i for i, body in enumerate(model.geom_bodyid)
             if body == self.nut_body and (model.geom_contype[i] or model.geom_conaffinity[i])
         }
-        finger_by_body = {int(joint.bodyid[0]): i for i, joint in enumerate(finger_joints[::3])}
-        for body, parent in enumerate(model.body_parentid):
-            if body not in finger_by_body and parent in finger_by_body:
-                finger_by_body[body] = finger_by_body[parent]
-        self.finger_by_geom = {
-            geom: finger_by_body[body]
-            for geom, body in enumerate(model.geom_bodyid)
-            if body in finger_by_body
-        }
+        owners, self.collision_lookup = hand_geometry(model)
+        self.finger_by_geom = {i: finger for i, finger in enumerate(owners) if 0 <= finger < 3}
+        self.contact_steps = np.zeros(len(PAIR_NAMES), dtype=np.int32)
+        self.gap_steps = np.zeros_like(self.contact_steps)
         if scene == "primitive":
             self.tips = [model.geom(f"tip_{i}_collision").id for i in range(1, 4)]
         else:
@@ -290,8 +287,18 @@ class ScrewEnv(gym.Env):
         self.position_torque_offset = self.preload_torque + POSITION_KD * data.qvel[self.finger_dofs]
         self.max_residual = max_residual
         self.steps = 0
+        self.contact_steps.fill(0)
+        self.gap_steps.fill(0)
         self.reward_totals = np.zeros(6)
         return self.observation(), {"max_coupling_residual_m": max_residual}
+
+    def self_contacts(self):
+        hits = np.zeros(len(PAIR_NAMES), dtype=bool)
+        for contact in self.data.contact:
+            pair = self.collision_lookup[contact.geom1, contact.geom2]
+            if pair >= 0 and contact.dist <= 0:
+                hits[pair] = True
+        return hits
 
     def step(self, action):
         model, data = self.model, self.data
@@ -335,8 +342,10 @@ class ScrewEnv(gym.Env):
                                    not np.isfinite(data.qvel).all())
             residual_exceedances += int(residual > RESIDUAL_LIMIT)
 
+        # Sample the last physics substep, as in mjlab's termination manager.
+        triggered = update_timers(self.contact_steps, self.gap_steps, self.self_contacts(),
+                                  physics_substeps * model.opt.timestep)
         mujoco.mj_forward(model, data)
-        # Monitor the noinvalid experiment without changing its termination rule.
         invalid = False
         self.steps += 1
         turn = self.start_angle - data.qpos[self.hinge]
@@ -365,10 +374,13 @@ class ScrewEnv(gym.Env):
             shaping[5] = 0.0
             reward += float(shaping.sum())
             self.reward_totals += shaping
+        collision = not success and bool(triggered.any())
         if success:
             reward += 1.0
         info = {
             "is_success": bool(success),
+            "self_collision": collision,
+            "self_collision_pairs": [PAIR_NAMES[i] for i in np.flatnonzero(triggered)] if collision else [],
             "simulation_anomaly": bool(invalid),
             "nonfinite_substeps": nonfinite_steps,
             "warning_count": int((data.warning.number - warning_counts).sum()),
@@ -393,7 +405,7 @@ class ScrewEnv(gym.Env):
                 episode_reward_energy=float(self.reward_totals[4]),
                 episode_reward_torque=float(self.reward_totals[5]),
             )
-        terminated = bool(success or invalid)
+        terminated = bool(success or invalid or collision)
         truncated = self.steps >= self.max_episode_steps and not terminated
         info.update(max_episode_steps=self.max_episode_steps, truncated=truncated)
         return self.observation(), float(reward), terminated, truncated, info
@@ -519,7 +531,7 @@ def main():
     validate(args.scene)
     output = args.output if args.output is not None else Path("runs") / "screw"
     output.mkdir(parents=True, exist_ok=args.resume is None)
-    metrics = ("is_success", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
+    metrics = ("is_success", "self_collision", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
     screw = ScrewEnv(args.observation_mode, scene=args.scene,
                      max_episode_steps=args.max_episode_steps, reward_mode=args.reward_mode)
     start_goal_deg = args.curriculum_start_deg or CURRICULUM_GOALS[0]

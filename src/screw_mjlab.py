@@ -3,7 +3,7 @@
 # dependencies = [
 #   "mjlab==1.3.0", "mujoco==3.8.0", "mujoco-warp==3.8.1",
 #   "warp-lang==1.12.1", "mjviser==0.0.11", "torch==2.15.0", "scipy",
-#   "gymnasium>=1.4.0", "stable-baselines3>=2.9.2",
+#   "gymnasium>=1.4.0",
 # ]
 # ///
 """Clockwise screw rotation. Run with uv run src/screw_mjlab.py train or play."""
@@ -36,8 +36,10 @@ from mjlab.viewer import ViewerConfig
 
 if __package__:
     from .grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
+    from .self_collision import PAIR_NAMES, hand_geometry, update_timers
 else:
     from grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
+    from self_collision import PAIR_NAMES, hand_geometry, update_timers
 
 SCENE = Path(__file__).resolve().parents[1] / "assets/MJCF/scene_screw_primitive.xml"
 GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 360)
@@ -98,6 +100,11 @@ class ScrewAction(ActionTerm):
         self.finger_dof = tensor(model.jnt_dofadr[fingers], torch.long)
         self.finger_pos = tensor(model.jnt_qposadr[fingers], torch.long)
         self.finger_joints = tensor(fingers, torch.long)
+        _, lookup = hand_geometry(model, prefix)
+        self.collision_lookup = tensor(lookup, torch.long)
+        self.contact_steps = torch.zeros(self.num_envs, len(PAIR_NAMES), dtype=torch.int32, device=self.device)
+        self.gap_steps = torch.zeros_like(self.contact_steps)
+        self.triggered_pairs = torch.zeros_like(self.contact_steps, dtype=torch.bool)
         self.limits = tensor(model.jnt_range[fingers]).T
         self.slide, self.hinge = model.jnt_qposadr[joints(["nut_slide", "nut_hinge"])].tolist()
         self.pitch = float(model.equality(prefix + "nut_screw").data[1])
@@ -162,6 +169,19 @@ class ScrewAction(ActionTerm):
         hits = (tip[:, None] == self.tips) & valid[:, None]
         counts = torch.zeros(self.num_envs, 3, device=self.device)
         counts.index_add_(0, contact.worldid.long().clamp(0, self.num_envs - 1), hits.float())
+        return counts > 0
+
+    def self_contacts(self):
+        data = self._env.sim.data
+        contact = data.contact
+        a, b = contact.geom.long().clamp(0, self.collision_lookup.shape[0] - 1).unbind(-1)
+        pair = self.collision_lookup[a, b]
+        valid = torch.arange(pair.numel(), device=self.device) < data.nacon[0]
+        valid &= (pair >= 0) & (contact.dist <= 0)
+        world = contact.worldid.long().clamp(0, self.num_envs - 1)
+        index = world * len(PAIR_NAMES) + pair.clamp_min(0)
+        counts = torch.zeros_like(self.contact_steps)
+        counts.view(-1).scatter_add_(0, index, valid.int())
         return counts > 0
 
     def hold_arm(self, data, pose):
@@ -229,6 +249,8 @@ class ScrewAction(ActionTerm):
         self.start_pos[ids] = d.qpos[ids[:, None], self.finger_pos]
         self.offset[ids] = d.ctrl[ids[:, None], self.fingers] + 0.1 * d.qvel[ids[:, None], self.finger_dof]
         self._raw[ids] = 0
+        self.contact_steps[ids] = 0
+        self.gap_steps[ids] = 0
         self.goal[ids] = self.stage_angles[self.stage]
         self.limit[ids] = self.stage_limits[self.stage]
 
@@ -276,8 +298,17 @@ def success(env):
     return turn(env) >= screw(env).goal
 
 
+def self_collision(env):
+    s = screw(env)
+    # Keep this step's result through auto-reset for batched replay.
+    s.triggered_pairs = update_timers(s.contact_steps, s.gap_steps, s.self_contacts(), env.step_dt)
+    return s.triggered_pairs.any(dim=1) & ~success(env)
+
+
 def timeout(env):
-    return (env.episode_length_buf >= screw(env).limit) & ~success(env)
+    # The preceding termination terms have already run for this step.
+    ended = env.termination_manager.get_term("success") | env.termination_manager.get_term("self_collision")
+    return (env.episode_length_buf >= screw(env).limit) & ~ended
 
 
 def rotation(env):
@@ -346,6 +377,7 @@ def env_cfg(args):
         observations={"actor": ObservationGroupCfg(terms={"base": ObservationTermCfg(func=observation)})},
         rewards=rewards, metrics=metrics, scale_rewards_by_dt=False,
         terminations={"success": TerminationTermCfg(func=success),
+                      "self_collision": TerminationTermCfg(func=self_collision),
                       "timeout": TerminationTermCfg(func=timeout, time_out=True)},
         curriculum={"goal_deg": CurriculumTermCfg(func=advance_stage)} if args.curriculum else {},
     )
@@ -526,7 +558,9 @@ def play_mujoco(args):
 
                 angle = math.degrees(info["turn_rad"])
                 rate = elapsed / (now - started)
-                status = "SUCCESS" if terminated else "TIMEOUT" if truncated else "RUNNING"
+                status = "SUCCESS" if info["is_success"] else "TIMEOUT" if truncated else "RUNNING"
+                if info["self_collision"]:
+                    status = "SELF_COLLISION " + ", ".join(info["self_collision_pairs"])
                 if viewer is not None:
                     viewer.set_texts((
                         None, None, "Rotation\nProgress\nStep\nSim Time\nActual RT\nStatus",
@@ -578,10 +612,17 @@ def main():
             obs = vec.get_observations()
             done = torch.zeros(args.num_envs, dtype=torch.bool, device=args.device)
             won = torch.zeros_like(done)
+            collisions = torch.zeros_like(screw(env).triggered_pairs)
             while not done.all():
                 obs, _, ends, _ = vec.step(policy(obs))
-                won |= ~done & env.reset_terminated
+                won |= ~done & env.termination_manager.get_term("success")
+                failed = ~done & env.termination_manager.get_term("self_collision")
+                collisions |= failed[:, None] & screw(env).triggered_pairs
                 done |= ends.bool()
+            if collisions.any():
+                counts = collisions.sum(dim=0).tolist()
+                pairs = ", ".join(f"{name}={n}" for name, n in zip(PAIR_NAMES, counts) if n)
+                print(f"SELF_COLLISION {collisions.any(dim=1).sum().item()}/{args.num_envs} | {pairs}")
             print(f"Success: {won.sum().item()}/{args.num_envs} at {args.goal_deg:g} degrees")
     finally:
         env.close()

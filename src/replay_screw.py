@@ -53,6 +53,8 @@ def play_episode(index, env, agent, obs, viewer):
         return None
     if info["is_success"]:
         reason = "success"
+    elif info["self_collision"]:
+        reason = "SELF_COLLISION " + ", ".join(info["self_collision_pairs"])
     elif info["simulation_anomaly"]:
         reason = "simulation anomaly"
     elif truncated:
