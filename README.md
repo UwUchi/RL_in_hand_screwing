@@ -93,13 +93,22 @@ uv run src/screw_mjlab.py play --checkpoint runs/screw_mjlab/<run>/model_<iter>.
 
 ### 预抓握姿态
 
-新训练默认使用 `--grasp-pose random`。每个环境在重置时独立、等概率选择下表中的一个姿态，再随机化螺母相位（±15°）。回合内机械臂锁定，策略只控制九个手指关节。预紧 100 个物理步后若未建立三指接触，保留所选姿态，最多重新采样 5 次螺母相位。
+新训练默认使用 `--grasp-pose random`。每个环境在重置时独立、等概率选择 `default`、`left`、`right` 中的一个姿态，再随机化螺母相位（±15°）。回合内机械臂锁定，策略只控制九个手指关节。预紧 100 个物理步后若未建立三指接触，保留所选姿态，最多重新采样 5 次螺母相位。
 
 | `--grasp-pose` | MJCF 关键帧 | 相对原姿态的变化 |
 |---|---|---|
 | `default` | `screw_pregrasp` | 原始姿态 |
 | `left` | `screw_tilt_left` | 以螺母中心为支点，绕世界 X 轴旋转 +3° |
 | `right` | `screw_tilt_right` | 绕同一轴旋转 −3° |
+| `optimized` | `screw_optimized` | 联合优化手掌位姿和九个手指关节，仅显式选择时使用 |
+
+`optimized` 的训练默认写入 `runs/screw_mjlab_optimized`，可用 `--output` 覆盖。生成命令只打印 XML。验证命令检查 100 次重置、3 秒零动作保持和加载时的手掌漂移，并比较新旧抓姿在 2 N 切向加载下扣除无切向力漂移后的转角。
+
+```bash
+uv run python -m src.generate_grasps --optimized
+uv run python -m src.validate_screw --scene primitive --grasp-pose optimized
+uv run src/screw_mjlab.py train --grasp-pose optimized --reward-mode relational --curriculum --rollout-length 32
+```
 
 续训和回放默认继承 checkpoint 的姿态设置，旧 checkpoint 默认使用 `default`。可显式指定姿态覆盖该设置。单环境默认用原生 MuJoCo 回放，也可指定 `--backend mjlab`。
 

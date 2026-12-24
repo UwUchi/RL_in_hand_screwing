@@ -13,9 +13,9 @@ from stable_baselines3.common.callbacks import BaseCallback
 
 
 if __package__:
-    from .grasp_poses import GRASP_KEYS, MAX_RETRIES
+    from .grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
 else:
-    from grasp_poses import GRASP_KEYS, MAX_RETRIES
+    from grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
 
 SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.xml"
 SCENES = {"mesh": SCENE, "primitive": SCENE.with_name("scene_screw_primitive.xml")}
@@ -65,6 +65,7 @@ class ScrewEnv(gym.Env):
             raise ValueError("The episode step limit must be positive.")
         self.observation_mode = observation_mode
         self.reward_mode = reward_mode
+        self.scene = scene
         self._fixed_max_episode_steps = max_episode_steps
         self.set_goal_degrees(goal_deg)
         self.model = mujoco.MjModel.from_xml_path(str(SCENES[scene]))
@@ -273,7 +274,7 @@ class ScrewEnv(gym.Env):
         self.expected_travel = self.pitch_coefficient * self.goal_rad
         model, data = self.model, self.data
         if self.grasp_pose == "random":
-            self._select_grasp(self.np_random.choice(tuple(GRASP_KEYS)))
+            self._select_grasp(self.np_random.choice(RANDOM_POSES))
         for self.grasp_retries in range(MAX_RETRIES + 1):
             max_residual = self._settle_grasp()
             contacts = self.tip_contacts()

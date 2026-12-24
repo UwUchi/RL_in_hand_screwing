@@ -35,12 +35,12 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.viewer import ViewerConfig
 
 if __package__:
-    from .grasp_poses import GRASP_KEYS, MAX_RETRIES
+    from .grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
 else:
-    from grasp_poses import GRASP_KEYS, MAX_RETRIES
+    from grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
 
 SCENE = Path(__file__).resolve().parents[1] / "assets/MJCF/scene_screw_primitive.xml"
-GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 105, 110, 120, 130, 150, 170, 190, 360)
+GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 360)
 DT = 0.001
 DECIMATION = 10
 ARM = [f"joint{i}" for i in range(1, 8)]
@@ -170,7 +170,7 @@ class ScrewAction(ActionTerm):
 
     def settle(self):
         if self.cfg.grasp_pose == "random":
-            self.preload_pose.random_(len(GRASP_KEYS))
+            self.preload_pose.random_(len(RANDOM_POSES))
         else:
             self.preload_pose.fill_(tuple(GRASP_KEYS).index(self.cfg.grasp_pose))
         sim = self.preload
@@ -324,7 +324,7 @@ def env_cfg(args):
     }
     if relational:
         metrics["power"] = MetricsTermCfg(func=power, per_substep=True)
-        rewards["pose"] = RewardTermCfg(func=pose_error, weight=-1e-5)
+        rewards["pose"] = RewardTermCfg(func=pose_error, weight=-3e-5)
         rewards["energy"] = RewardTermCfg(func=lambda env: screw(env).energy, weight=-0.05)
 
     limit = args.max_episode_steps or math.ceil(1900 * max(1, args.goal_deg / 60))
