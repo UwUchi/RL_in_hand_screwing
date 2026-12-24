@@ -316,6 +316,11 @@ def rotation(env):
     return ((s.previous - env.sim.data.qpos[:, s.hinge]) / math.radians(30)).clamp_max(0.008)
 
 
+def support_error(env):
+    contacts = screw(env).contacts(env.sim)
+    return (2 - contacts.sum(dim=1)).clamp_min(0).float()
+
+
 def pose_error(env):
     s = screw(env)
     return (env.sim.data.qpos[:, s.finger_pos] - s.start_pos).square().sum(1)
@@ -355,6 +360,7 @@ def env_cfg(args):
     }
     if relational:
         metrics["power"] = MetricsTermCfg(func=power, per_substep=True)
+        rewards["support"] = RewardTermCfg(func=support_error, weight=-0.0002)
         rewards["pose"] = RewardTermCfg(func=pose_error, weight=-3e-5)
         rewards["energy"] = RewardTermCfg(func=lambda env: screw(env).energy, weight=-0.05)
 
