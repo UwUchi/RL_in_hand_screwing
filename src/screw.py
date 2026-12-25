@@ -1,4 +1,4 @@
-"""MuJoCo environment and PPO entry point for clockwise screw rotation."""
+"""Native MuJoCo environment for clockwise screw rotation."""
 
 from math import ceil
 from pathlib import Path
@@ -36,29 +36,15 @@ POSITION_KD = 0.10
 TIP_POSITION_SCALE = 0.05  # m
 TIP_FORCE_SCALE = 3.0  # N
 
-# reward
-ROTATION_SCALE = np.deg2rad(30.0)
-REW_ROT_MAX = 0.008  # 0.24 degrees of forward rotation per control step
-DRIVE_TORQUE_REFERENCE = 0.10  # N m, calibrated against the 105-degree policy replay
-POSE_PENALTY_WEIGHT = 1e-5  # reward per rad squared
-DRIVE_REWARD_WEIGHT = 5e-5  # per finger, for a total ceiling of 1.5e-4 per step
-ENERGY_REWARD_WEIGHT = 0.01 * 5 # reward per joule of absolute finger work
-TORQUE_REWARD_WEIGHT = 3e-5  # reward per squared newton-meter
-REWARD_MODES = ("base", "relational")
-
-
 
 class ScrewEnv(gym.Env):
     """Hold the arm at the pregrasp pose and control nine finger joints."""
 
     def __init__(self, goal_deg=FULL_TURN_DEG,
-                 *, max_episode_steps=None, reward_mode="base", scene="mesh", grasp_pose="default"):
+                 *, max_episode_steps=None, scene="mesh", grasp_pose="default"):
         super().__init__()
-        if reward_mode not in REWARD_MODES:
-            raise ValueError(f"Unknown reward mode: {reward_mode}")
         if max_episode_steps is not None and max_episode_steps <= 0:
             raise ValueError("The episode step limit must be positive.")
-        self.reward_mode = reward_mode
         self.scene = scene
         self._fixed_max_episode_steps = max_episode_steps
         self.set_goal_degrees(goal_deg)
@@ -75,16 +61,13 @@ class ScrewEnv(gym.Env):
         self.finger_qpos = [joint.qposadr[0] for joint in finger_joints]
         self.finger_position_limits = model.jnt_range[[joint.id for joint in finger_joints]].T
         self.slide = model.joint("nut_slide").qposadr[0]
-        hinge_joint = model.joint("nut_hinge")
-        self.hinge = hinge_joint.qposadr[0]
-        self.hinge_joint_id = hinge_joint.id
+        self.hinge = model.joint("nut_hinge").qposadr[0]
         self.nut_body = model.body("nut").id
         self.nut_geoms = {
             i for i, body in enumerate(model.geom_bodyid)
             if body == self.nut_body and (model.geom_contype[i] or model.geom_conaffinity[i])
         }
-        owners, self.collision_lookup = hand_geometry(model)
-        self.finger_by_geom = {i: finger for i, finger in enumerate(owners) if 0 <= finger < 3}
+        _, self.collision_lookup = hand_geometry(model)
         self.contact_steps = np.zeros(len(PAIR_NAMES), dtype=np.int32)
         self.gap_steps = np.zeros_like(self.contact_steps)
         if scene == "primitive":
@@ -173,33 +156,6 @@ class ScrewEnv(gym.Env):
                 forces[tip] += wrench[0]
         return np.array([forces[tip] for tip in self.tips])
 
-    def finger_drive_torques(self):
-        """Return each finger's signed torque on the nut, positive clockwise."""
-        data = self.data
-        axis = -data.xaxis[self.hinge_joint_id]
-        anchor = data.xanchor[self.hinge_joint_id]
-        torques = np.zeros(3)
-        wrench = np.zeros(6)
-        for index, contact in enumerate(data.contact[:data.ncon]):
-            if contact.efc_address < 0:
-                continue
-            # MuJoCo reports the wrench on geom2 in the contact frame.
-            if contact.geom2 in self.nut_geoms:
-                finger = self.finger_by_geom.get(contact.geom1)
-                sign = 1.0
-            elif contact.geom1 in self.nut_geoms:
-                finger = self.finger_by_geom.get(contact.geom2)
-                sign = -1.0
-            else:
-                continue
-            if finger is None:
-                continue
-            mujoco.mj_contactForce(self.model, data, index, wrench)
-            force, moment = wrench.reshape(2, 3) @ contact.frame.reshape(3, 3)
-            lever_arm = contact.pos - anchor
-            torques[finger] += sign * (axis @ (np.cross(lever_arm, force) + moment))
-        return torques
-
     def observation(self):
         data = self.data
         features = [
@@ -264,7 +220,6 @@ class ScrewEnv(gym.Env):
         self.steps = 0
         self.contact_steps.fill(0)
         self.gap_steps.fill(0)
-        self.reward_totals = np.zeros(6)
         return self.observation(), {"max_coupling_residual_m": max_residual}
 
     def self_contacts(self):
@@ -282,14 +237,10 @@ class ScrewEnv(gym.Env):
             data.qpos[self.finger_qpos] + POSITION_INCREMENT * action,
             *self.finger_position_limits,
         )
-        previous_angle = float(data.qpos[self.hinge])
         warning_counts = data.warning.number.copy()
         # Smooth abrupt torque changes at first contact (50 ms time constant).
         blend = -np.expm1(-model.opt.timestep / 0.05)
         nonfinite_steps = residual_exceedances = 0
-        relational = self.reward_mode == "relational"
-        finger_energy = 0.0
-        finger_torque_squared_sum = 0.0
         physics_substeps = 10
         for _ in range(physics_substeps):
             mujoco.mj_forward(model, data)
@@ -301,15 +252,7 @@ class ScrewEnv(gym.Env):
                 *self.finger_torque_limits,
             )
             data.ctrl[self.fingers] += blend * (torque - data.ctrl[self.fingers])
-            if relational:
-                finger_velocity = data.qvel[self.finger_dofs]
             mujoco.mj_step(model, data)
-            if relational:
-                # mj_step computes actuator torque at the start of the substep.
-                finger_torque = data.qfrc_actuator[self.finger_dofs]
-                finger_power = finger_torque * finger_velocity
-                finger_energy += np.abs(finger_power).sum() * model.opt.timestep
-                finger_torque_squared_sum += finger_torque @ finger_torque
             residual = abs(self.residual())
             self.max_residual = max(self.max_residual, residual)
             nonfinite_steps += int(not np.isfinite(residual) or
@@ -330,28 +273,7 @@ class ScrewEnv(gym.Env):
             and turn >= self.goal_rad
             # and abs(travel - self.expected_travel) <= RESIDUAL_LIMIT
         )
-        reward_rotation = min((previous_angle - data.qpos[self.hinge]) / ROTATION_SCALE, REW_ROT_MAX)
-        reward = -1.0 if invalid else reward_rotation
-        contacts = self.tip_contacts()
-        shaping = np.zeros(6)
-        if relational and not invalid:
-            # shaping[0] = -0.0002 * max(0, 2 - int(contacts.sum())) # reward_support
-            shaping[0] = 0.0
-            pose_error = data.qpos[self.finger_qpos] - self.start_finger_position
-            shaping[1] = -POSE_PENALTY_WEIGHT * np.sum(pose_error ** 2)
-            # shaping[2] = -0.00005 * (abs(self.residual()) / RESIDUAL_LIMIT) ** 2 # reward_residual
-            shaping[2] = 0.0
-            # drive_torques = np.maximum(0.0, self.finger_drive_torques())
-            # shaping[3] = DRIVE_REWARD_WEIGHT * np.tanh(drive_torques / DRIVE_TORQUE_REFERENCE).sum()
-            shaping[3] = 0.0
-            shaping[4] = -ENERGY_REWARD_WEIGHT * finger_energy
-            # shaping[5] = -TORQUE_REWARD_WEIGHT * (finger_torque_squared_sum / physics_substeps)
-            shaping[5] = 0.0
-            reward += float(shaping.sum())
-            self.reward_totals += shaping
         collision = not success and bool(triggered.any())
-        if success:
-            reward += 1.0
         info = {
             "is_success": bool(success),
             "self_collision": collision,
@@ -363,24 +285,9 @@ class ScrewEnv(gym.Env):
             "turn_rad": float(turn),
             "travel_m": float(travel),
             "max_coupling_residual_m": self.max_residual,
+            "contact_count": int(self.tip_contacts().sum()),
         }
-        if relational:
-            info.update(
-                contact_count=int(contacts.sum()),
-                reward_support=float(shaping[0]),
-                reward_pose=float(shaping[1]),
-                reward_residual=float(shaping[2]),
-                reward_drive=float(shaping[3]),
-                reward_energy=float(shaping[4]),
-                reward_torque=float(shaping[5]),
-                episode_reward_support=float(self.reward_totals[0]),
-                episode_reward_pose=float(self.reward_totals[1]),
-                episode_reward_residual=float(self.reward_totals[2]),
-                episode_reward_drive=float(self.reward_totals[3]),
-                episode_reward_energy=float(self.reward_totals[4]),
-                episode_reward_torque=float(self.reward_totals[5]),
-            )
         terminated = bool(success or invalid or collision)
         truncated = self.steps >= self.max_episode_steps and not terminated
         info.update(max_episode_steps=self.max_episode_steps, truncated=truncated)
-        return self.observation(), float(reward), terminated, truncated, info
+        return self.observation(), 0.0, terminated, truncated, info

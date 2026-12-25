@@ -526,7 +526,7 @@ def play_mujoco(args):
     else:
         from screw import ScrewEnv
 
-    with ScrewEnv(scene="primitive", grasp_pose=args.grasp_pose, reward_mode=args.reward_mode,
+    with ScrewEnv(scene="primitive", grasp_pose=args.grasp_pose,
                   goal_deg=args.goal_deg, max_episode_steps=args.max_episode_steps) as env:
         policy = cpu_policy(args, env)
         obs, _ = env.reset(seed=args.seed)
