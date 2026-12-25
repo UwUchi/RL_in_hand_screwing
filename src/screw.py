@@ -73,7 +73,7 @@ class ScrewEnv(gym.Env):
             i for i, body in enumerate(model.geom_bodyid)
             if body == self.nut_body and (model.geom_contype[i] or model.geom_conaffinity[i])
         }
-        _, self.collision_lookup = hand_geometry(model)
+        self.collision_lookup, self.exempt_contacts = hand_geometry(model)
         self.contact_steps = np.zeros(len(PAIR_NAMES), dtype=np.int32)
         self.gap_steps = np.zeros_like(self.contact_steps)
         if scene == "primitive":

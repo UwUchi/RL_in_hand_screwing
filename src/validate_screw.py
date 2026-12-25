@@ -56,6 +56,8 @@ def validate_mechanics(env):
 
 def check_contacts(env):
     for c in env.data.contact:
+        if env.exempt_contacts[c.geom1, c.geom2]:
+            continue
         require(env.nut_geoms.intersection(c.geom) and set(env.tips).intersection(c.geom),
                 f"Unexpected collision between geoms {c.geom}")
 

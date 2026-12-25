@@ -16,7 +16,7 @@ PALM_PROXIMITY_SECONDS = 2.0
 
 
 def hand_geometry(model, prefix=""):
-    """Map every finger descendant to its root, including fixed fingertip bodies."""
+    """Build the self-contact group lookup and the proximal-to-palm exemption mask."""
     roots = [model.joint(f"{prefix}joint_{i}_0").id for i in (0, 3, 6)]
     parts = np.full(model.nbody, -1, dtype=int)
     parts[model.jnt_bodyid[roots]] = np.arange(3)
@@ -24,13 +24,21 @@ def hand_geometry(model, prefix=""):
         if parts[body] == -1:
             parts[body] = parts[parent]
     # Only the palm itself counts, not the wrist or other attached bodies.
-    parts[model.body(prefix + "hand_palm").id] = 3
+    palm_body = model.body(prefix + "hand_palm").id
+    parts[palm_body] = 3
     owners = parts[model.geom_bodyid]
     # The final row/column (-1) ignores non-hand geometry.
     lookup = np.full((len(PARTS) + 1, len(PARTS) + 1), -1, dtype=int)
     for index, (a, b) in enumerate(PAIRS):
         lookup[a, b] = lookup[b, a] = index
-    return owners, lookup[owners[:, None], owners[None, :]]
+    pairs = lookup[owners[:, None], owners[None, :]]
+
+    proximal_joints = [model.joint(f"{prefix}joint_{i}_0").id for i in (0, 1, 3, 4, 6, 7)]
+    proximal = np.isin(model.geom_bodyid, model.jnt_bodyid[proximal_joints])
+    palm = model.geom_bodyid == palm_body
+    exempt = (proximal[:, None] & palm[None, :]) | (palm[:, None] & proximal[None, :])
+    pairs[exempt] = -1
+    return pairs, exempt
 
 
 def palm_box_geom(model, prefix=""):

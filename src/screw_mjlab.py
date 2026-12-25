@@ -98,7 +98,7 @@ class ScrewAction(ActionTerm):
         self.finger_dof = tensor(model.jnt_dofadr[fingers], torch.long)
         self.finger_pos = tensor(model.jnt_qposadr[fingers], torch.long)
         self.finger_joints = tensor(fingers, torch.long)
-        _, lookup = hand_geometry(model, prefix)
+        lookup, _ = hand_geometry(model, prefix)
         self.collision_lookup = tensor(lookup, torch.long)
         self.contact_steps = torch.zeros(self.num_envs, len(PAIR_NAMES), dtype=torch.int32, device=self.device)
         self.gap_steps = torch.zeros_like(self.contact_steps)
