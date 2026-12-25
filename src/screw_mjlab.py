@@ -28,10 +28,16 @@ from mjlab.viewer import ViewerConfig
 
 if __package__:
     from .grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
-    from .self_collision import PAIR_NAMES, hand_geometry, update_timers
+    from .self_collision import (
+        PAIR_NAMES, PALM_PROXIMITY_METERS, hand_geometry, palm_box_geom, tips_near_palm,
+        update_palm_proximity, update_timers,
+    )
 else:
     from grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
-    from self_collision import PAIR_NAMES, hand_geometry, update_timers
+    from self_collision import (
+        PAIR_NAMES, PALM_PROXIMITY_METERS, hand_geometry, palm_box_geom, tips_near_palm,
+        update_palm_proximity, update_timers,
+    )
 
 SCENE = Path(__file__).resolve().parents[1] / "assets/MJCF/scene_screw_primitive.xml"
 GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 260, 360)
@@ -101,8 +107,15 @@ class ScrewAction(ActionTerm):
         self.slide, self.hinge = model.jnt_qposadr[joints(["nut_slide", "nut_hinge"])].tolist()
         self.pitch = float(model.equality(prefix + "nut_screw").data[1])
         self.nut = model.body(prefix + "nut").id
-        self.tips = tensor([model.geom(prefix + f"tip_{i}_collision").id
-                            for i in range(1, 4)], torch.long)
+        tips = [model.geom(prefix + f"tip_{i}_collision").id for i in range(1, 4)]
+        self.tips = tensor(tips, torch.long)
+        self.palm_box = palm_box_geom(model, prefix)
+        self.tip_palm_pairs = tensor(lookup[tips, self.palm_box], torch.long)
+        self.tip_radii_with_margin = tensor(model.geom_size[tips, 0] + PALM_PROXIMITY_METERS)
+        self.palm_half_size = tensor(model.geom_size[self.palm_box])
+        self.palm_proximity_steps = torch.zeros(
+            self.num_envs, len(tips), dtype=torch.int32, device=self.device,
+        )
         self.nut_geom = tensor((model.geom_bodyid == self.nut) &
                                ((model.geom_contype | model.geom_conaffinity) != 0), torch.bool)
         self.arm = tensor([model.actuator(prefix + n).id for n in ARM], torch.long)
@@ -176,6 +189,13 @@ class ScrewAction(ActionTerm):
         counts.view(-1).scatter_add_(0, index, valid.int())
         return counts > 0
 
+    def palm_proximity(self):
+        data = self._env.sim.data
+        return tips_near_palm(
+            data.geom_xpos[:, self.tips], self.tip_radii_with_margin,
+            data.geom_xpos[:, self.palm_box], data.geom_xmat[:, self.palm_box], self.palm_half_size,
+        )
+
     def hold_arm(self, data, pose):
         target = self.arm_targets[pose] + data.qfrc_bias[:, self.arm_dof] / self.gain
         data.ctrl[:, self.arm] = target.clamp(*self.arm_range)
@@ -243,6 +263,7 @@ class ScrewAction(ActionTerm):
         self._raw[ids] = 0
         self.contact_steps[ids] = 0
         self.gap_steps[ids] = 0
+        self.palm_proximity_steps[ids] = 0
         self.goal[ids] = self.stage_angles[self.stage]
         self.limit[ids] = self.stage_limits[self.stage]
 
@@ -294,6 +315,9 @@ def self_collision(env):
     s = screw(env)
     # Keep this step's result through auto-reset for batched replay.
     s.triggered_pairs = update_timers(s.contact_steps, s.gap_steps, s.self_contacts(), env.step_dt)
+    s.triggered_pairs[:, s.tip_palm_pairs] |= update_palm_proximity(
+        s.palm_proximity_steps, s.palm_proximity(), env.step_dt,
+    )
     return s.triggered_pairs.any(dim=1) & ~success(env)
 
 

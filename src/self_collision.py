@@ -1,7 +1,9 @@
 """Hand self-contact classification and timers shared by MuJoCo and mjlab."""
 
 from itertools import combinations
+from math import floor
 
+import mujoco
 import numpy as np
 
 PARTS = ("finger_1", "finger_2", "finger_3", "palm")
@@ -9,6 +11,8 @@ PAIRS = tuple(combinations(range(len(PARTS)), 2))
 PAIR_NAMES = tuple(f"{PARTS[a]}-{PARTS[b]}" for a, b in PAIRS)
 CONTACT_SECONDS = 2.0
 GAP_SECONDS = 0.2
+PALM_PROXIMITY_METERS = 0.001
+PALM_PROXIMITY_SECONDS = 2.0
 
 
 def hand_geometry(model, prefix=""):
@@ -27,6 +31,28 @@ def hand_geometry(model, prefix=""):
     for index, (a, b) in enumerate(PAIRS):
         lookup[a, b] = lookup[b, a] = index
     return owners, lookup[owners[:, None], owners[None, :]]
+
+
+def palm_box_geom(model, prefix=""):
+    palm = model.body(prefix + "hand_palm").id
+    is_box = model.geom_type == mujoco.mjtGeom.mjGEOM_BOX
+    collidable = (model.geom_contype | model.geom_conaffinity) != 0
+    return np.flatnonzero((model.geom_bodyid == palm) & is_box & collidable).item()
+
+
+def tips_near_palm(tip_positions, tip_radii_with_margin, palm_position, palm_rotation, palm_half_size):
+    """Check sphere-to-box proximity for NumPy or batched Torch arrays."""
+    relative_positions = tip_positions - palm_position[..., None, :]
+    # Keep full float32 precision when mjlab enables TF32 matrix multiplication.
+    local_positions = (relative_positions[..., None] * palm_rotation[..., None, :, :]).sum(-2)
+    offsets = (abs(local_positions) - palm_half_size).clip(0, None)
+    return (offsets ** 2).sum(-1) < tip_radii_with_margin ** 2
+
+
+def update_palm_proximity(proximity_steps, hits, step_dt):
+    """Count near samples over the whole episode, independently for each tip."""
+    proximity_steps += hits
+    return proximity_steps > floor(PALM_PROXIMITY_SECONDS / step_dt)
 
 
 def update_timers(contact_steps, gap_steps, hits, step_dt):

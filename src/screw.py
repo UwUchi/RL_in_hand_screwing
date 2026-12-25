@@ -10,10 +10,16 @@ import numpy as np
 
 if __package__:
     from .grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
-    from .self_collision import PAIR_NAMES, hand_geometry, update_timers
+    from .self_collision import (
+        PAIR_NAMES, PALM_PROXIMITY_METERS, hand_geometry, palm_box_geom, tips_near_palm,
+        update_palm_proximity, update_timers,
+    )
 else:
     from grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
-    from self_collision import PAIR_NAMES, hand_geometry, update_timers
+    from self_collision import (
+        PAIR_NAMES, PALM_PROXIMITY_METERS, hand_geometry, palm_box_geom, tips_near_palm,
+        update_palm_proximity, update_timers,
+    )
 
 SCENE = Path(__file__).resolve().parents[1] / "assets" / "MJCF" / "scene_screw.xml"
 SCENES = {"mesh": SCENE, "primitive": SCENE.with_name("scene_screw_primitive.xml")}
@@ -72,6 +78,10 @@ class ScrewEnv(gym.Env):
         self.gap_steps = np.zeros_like(self.contact_steps)
         if scene == "primitive":
             self.tips = [model.geom(f"tip_{i}_collision").id for i in range(1, 4)]
+            self.palm_box = palm_box_geom(model)
+            self.tip_palm_pairs = self.collision_lookup[self.tips, self.palm_box]
+            self.tip_radii_with_margin = model.geom_size[self.tips, 0] + PALM_PROXIMITY_METERS
+            self.palm_proximity_steps = np.zeros(len(self.tips), dtype=np.int32)
         else:
             tip_mesh = model.mesh("f4").id
             self.tips = [
@@ -220,6 +230,8 @@ class ScrewEnv(gym.Env):
         self.steps = 0
         self.contact_steps.fill(0)
         self.gap_steps.fill(0)
+        if self.scene == "primitive":
+            self.palm_proximity_steps.fill(0)
         return self.observation(), {"max_coupling_residual_m": max_residual}
 
     def self_contacts(self):
@@ -261,8 +273,17 @@ class ScrewEnv(gym.Env):
             residual_exceedances += int(residual > RESIDUAL_LIMIT)
 
         # Sample the last physics substep, as in mjlab's termination manager.
-        triggered = update_timers(self.contact_steps, self.gap_steps, self.self_contacts(),
-                                  physics_substeps * model.opt.timestep)
+        step_dt = physics_substeps * model.opt.timestep
+        triggered = update_timers(self.contact_steps, self.gap_steps, self.self_contacts(), step_dt)
+        if self.scene == "primitive":
+            near_palm = tips_near_palm(
+                data.geom_xpos[self.tips], self.tip_radii_with_margin,
+                data.geom_xpos[self.palm_box], data.geom_xmat[self.palm_box].reshape(3, 3),
+                model.geom_size[self.palm_box],
+            )
+            triggered[self.tip_palm_pairs] |= update_palm_proximity(
+                self.palm_proximity_steps, near_palm, step_dt,
+            )
         mujoco.mj_forward(model, data)
         invalid = False
         self.steps += 1

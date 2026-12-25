@@ -92,6 +92,8 @@ uv run src/screw_mjlab.py play --checkpoint runs/screw_mjlab/<run>/model_<iter>.
 
 原生 MuJoCo 和 mjlab 都按 100 Hz 检测三组手指互碰和三组手指与手掌接触。每组独立计时，所有指节和指尖均计入，同一控制步的多个接触点只计一次。分离期间暂停计时，连续分离超过 0.2 秒才清零。任一组累计接触达到 2 秒就以 `SELF_COLLISION` 提前结束回合，计为失败，不额外扣分。仅脱离螺母不会触发此规则。
 
+在 `primitive` 场景中，每根指尖还独立累计与手掌碰撞盒的表面距离小于 1 mm 的时间。拉开后暂停累计，回合重置时清零。任一指尖累计超过 2 秒（第 201 个符合条件的控制步），同样以 `SELF_COLLISION` 提前结束回合，并报告对应的手指–手掌组合。
+
 同一步达到旋转目标时优先判成功，自碰撞优先于超时。该规则也适用于旧模型回放。mjlab 日志中的 `Episode_Termination/self_collision` 记录自碰撞终止次数。
 
 ### 预抓握姿态
