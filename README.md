@@ -63,7 +63,7 @@ uv run src/screw_mjlab.py play --checkpoint runs/screw_mjlab/model_999.pt --num-
 
 物理验证默认使用 `mesh`（`scene_screw.xml`）。mjlab 训练和两种回放后端均使用 `primitive`（`scene_screw_primitive.xml`）。`primitive` 保留视觉网格，使用基本几何体计算碰撞，三个球形指尖抓取由六个盒子围成的螺母。可在 MuJoCo Viewer 中查看第 3 组碰撞体。
 
-新训练默认为 `--grasp-pose random`，每次重置等概率选择 `default`、`left`、`right` 中的一个姿态，并在 ±15° 内随机采样螺母相位。预紧 100 个物理步后若尚未建立三指接触，保留已选姿态，最多重采样五次相位。
+新训练默认为 `--grasp-pose random`，每次重置等概率选择 `default`、`left`、`right` 中的一个姿态，默认在 ±15° 内随机采样螺母相位。`--phase-range-deg` 指定相位偏移半宽，设为 0 时固定为关键帧相位。续训和回放默认继承检查点配置，旧检查点按 15° 处理。预紧 100 个物理步后若尚未建立三指接触，保留已选姿态，随机相位最多重采样五次，固定相位直接报告失败。
 
 | `--grasp-pose` | MJCF 关键帧 | 姿态 |
 | --- | --- | --- |
@@ -92,3 +92,7 @@ uv run python -m src.validate_screw --scene primitive --grasp-pose optimized
 | [docs/](docs/) | 物理环境、决策过程、奖励、训练和评估等项目文档 |
 | [pyproject.toml](pyproject.toml)、[uv.lock](uv.lock)、[.python-version](.python-version) | Python 版本与依赖配置 |
 | [runs/](runs/) | 存放本地生成的训练日志和检查点 |
+
+## 实验
+
+[初始相位随机化消融实验](docs/实验.md)给出两组课程训练和配对测试方案。用 `uv run python -m src.phase_ablation --dry-run` 预览命令。[训练过程](docs/训练过程.md)介绍 PPO 采样与策略更新，[策略评估](docs/策略评估.md)说明训练曲线、相位扫描和指标统计。

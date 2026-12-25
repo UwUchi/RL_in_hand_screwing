@@ -74,6 +74,7 @@ class ScrewActionCfg(ActionTermCfg):
     curriculum: bool
     relational: bool
     grasp_pose: str
+    phase_range_deg: float = 15.0
 
     def build(self, env):
         return ScrewAction(self, env)
@@ -207,7 +208,8 @@ class ScrewAction(ActionTerm):
             self.preload_pose.fill_(tuple(GRASP_KEYS).index(self.cfg.grasp_pose))
         sim = self.preload
         sim.model.eq_data[:, self.locks, 0] = self.lock_targets[self.preload_pose]
-        phase = torch.empty_like(self.goal).uniform_(-math.pi / 12, math.pi / 12)
+        limit = math.radians(self.cfg.phase_range_deg)
+        phase = torch.empty_like(self.goal).uniform_(-limit, limit)
         for attempt in range(MAX_RETRIES + 1):
             self._settle_batch(phase)
             contacts = self.contacts(sim)
@@ -215,13 +217,13 @@ class ScrewAction(ActionTerm):
             if not failed.any():
                 self.available = self.num_envs
                 return
-            if attempt == MAX_RETRIES:
+            if not limit or attempt == MAX_RETRIES:
                 idx = failed.nonzero()[0, 0]
                 pose = tuple(GRASP_KEYS)[self.preload_pose[idx].item()]
                 raise RuntimeError(f"Pregrasp {pose} failed after {attempt} retries: "
                                    f"contacts={contacts[idx].tolist()}")
             # Replay identical inputs for successful worlds in the batched simulator.
-            phase[failed] = torch.empty_like(phase[failed]).uniform_(-math.pi / 12, math.pi / 12)
+            phase[failed] = torch.empty_like(phase[failed]).uniform_(-limit, limit)
 
     def _settle_batch(self, phase):
         sim = self.preload
@@ -395,6 +397,7 @@ def env_cfg(args):
                                            cone="elliptic", impratio=10.0)),
         actions={"screw": ScrewActionCfg(entity_name="task", goal_deg=args.goal_deg,
                                          max_steps=args.max_episode_steps, grasp_pose=args.grasp_pose,
+                                         phase_range_deg=args.phase_range_deg,
                                          curriculum=args.curriculum, relational=relational)},
         events={"pregrasp": EventTermCfg(func=reset_grasp, mode="reset")},
         observations={"actor": ObservationGroupCfg(terms={"base": ObservationTermCfg(func=observation)})},
@@ -442,7 +445,8 @@ class ScrewRunner(MjlabOnPolicyRunner):
         s = screw(self.env.unwrapped)
         task = dict(goal_deg=s.stages[s.stage].item(), curriculum=s.cfg.curriculum,
                     reward_mode="relational" if s.cfg.relational else "base",
-                    grasp_pose=s.cfg.grasp_pose, max_episode_steps=s.cfg.max_steps, stage_steps=s.stage_steps, recent=s.recent)
+                    grasp_pose=s.cfg.grasp_pose, phase_range_deg=s.cfg.phase_range_deg,
+                    max_episode_steps=s.cfg.max_steps, stage_steps=s.stage_steps, recent=s.recent)
         super().save(path, {**(infos or {}), "screw": task})
 
 
@@ -459,6 +463,8 @@ def parse_args():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--grasp-pose", choices=("random", *GRASP_KEYS),
                         help="Initial grasp (default: random for new training, saved pose for checkpoints)")
+    parser.add_argument("--phase-range-deg", type=float,
+                        help="Initial phase half-width in degrees (default 15, 0 fixes phase)")
     parser.add_argument("--reward-mode", choices=("base", "relational"))
     parser.add_argument("--max-episode-steps", type=int)
     parser.add_argument("--goal-deg", type=float)
@@ -500,6 +506,10 @@ def parse_args():
         if args.backend == "mujoco":
             args.actor_state = checkpoint["actor_state_dict"]
     args.grasp_pose = args.grasp_pose or (task.get("grasp_pose", "default") if args.checkpoint else "random")
+    if args.phase_range_deg is None:
+        args.phase_range_deg = task.get("phase_range_deg", 15.0)
+    if not math.isfinite(args.phase_range_deg) or args.phase_range_deg < 0:
+        parser.error("--phase-range-deg must be finite and nonnegative")
     args.reward_mode = args.reward_mode or task.get("reward_mode", "base")
     if args.max_episode_steps is None:
         args.max_episode_steps = task.get("max_episode_steps")
@@ -543,7 +553,7 @@ def play_mujoco(args):
     else:
         from screw import ScrewEnv
 
-    with ScrewEnv(scene="primitive", grasp_pose=args.grasp_pose,
+    with ScrewEnv(scene="primitive", grasp_pose=args.grasp_pose, phase_range_deg=args.phase_range_deg,
                   goal_deg=args.goal_deg, max_episode_steps=args.max_episode_steps) as env:
         policy = cpu_policy(args, env)
         obs, _ = env.reset(seed=args.seed)

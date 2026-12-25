@@ -26,7 +26,6 @@ SCENES = {"mesh": SCENE, "primitive": SCENE.with_name("scene_screw_primitive.xml
 RESIDUAL_LIMIT = 1e-4  # m
 TURN = 2.0 * np.pi
 FULL_TURN_DEG = 360.0
-INITIAL_PHASE_LIMIT = np.deg2rad(15.0)
 # RL env
 MIN_EPISODE_STEPS = 1900
 EPISODE_STEPS_REFERENCE_GOAL_DEG = 60.0
@@ -43,14 +42,21 @@ TIP_POSITION_SCALE = 0.05  # m
 TIP_FORCE_SCALE = 3.0  # N
 
 
+class PregraspError(RuntimeError):
+    """The requested initialization could not establish a valid grasp."""
+
+
 class ScrewEnv(gym.Env):
     """Hold the arm at the pregrasp pose and control nine finger joints."""
 
     def __init__(self, goal_deg=FULL_TURN_DEG,
-                 *, max_episode_steps=None, scene="mesh", grasp_pose="default"):
+                 *, max_episode_steps=None, scene="mesh", grasp_pose="default", phase_range_deg=15.0):
         super().__init__()
         if max_episode_steps is not None and max_episode_steps <= 0:
             raise ValueError("The episode step limit must be positive.")
+        if not np.isfinite(phase_range_deg) or phase_range_deg < 0:
+            raise ValueError("Phase range must be finite and nonnegative")
+        self.phase_range_deg = phase_range_deg
         self.scene = scene
         self._fixed_max_episode_steps = max_episode_steps
         self.set_goal_degrees(goal_deg)
@@ -181,12 +187,12 @@ class ScrewEnv(gym.Env):
             self.pregrasp.qpos[self.arm_qpos] - model.qpos0[self.arm_qpos]
         )
 
-    def _settle_grasp(self):
+    def _settle_grasp(self, phase_deg):
         model, data = self.model, self.data
         # Keyframe reset preserves externally applied forces from the previous run.
         mujoco.mj_resetData(model, data)
         mujoco.mj_resetDataKeyframe(model, data, self.pregrasp.id)
-        phase_offset = self.np_random.uniform(-INITIAL_PHASE_LIMIT, INITIAL_PHASE_LIMIT)
+        phase_offset = np.deg2rad(phase_deg)
         data.qpos[self.hinge] += phase_offset
         data.qpos[self.slide] += self.pitch_coefficient * phase_offset
         data.eq_active[self.arm_locks] = True
@@ -213,13 +219,19 @@ class ScrewEnv(gym.Env):
         model, data = self.model, self.data
         if self.grasp_pose == "random":
             self._select_grasp(self.np_random.choice(RANDOM_POSES))
-        for self.grasp_retries in range(MAX_RETRIES + 1):
-            max_residual = self._settle_grasp()
+        fixed = (options or {}).get("phase_deg")
+        if fixed is not None and not np.isfinite(fixed):
+            raise ValueError("Phase must be finite")
+        retries = MAX_RETRIES if fixed is None and self.phase_range_deg else 0
+        for self.grasp_retries in range(retries + 1):
+            self.phase_deg = (self.np_random.uniform(-self.phase_range_deg, self.phase_range_deg)
+                              if fixed is None else fixed)
+            max_residual = self._settle_grasp(self.phase_deg)
             contacts = self.tip_contacts()
             if contacts.all() and max_residual <= RESIDUAL_LIMIT:
                 break
         else:
-            raise RuntimeError(f"{self.pregrasp.name} failed after {MAX_RETRIES} retries: "
+            raise PregraspError(f"{self.pregrasp.name} failed at {self.phase_deg} deg after {retries} retries: "
                                f"contacts={contacts}, residual={max_residual}")
         self.start_angle = float(data.qpos[self.hinge])
         self.start_slide = float(data.qpos[self.slide])
@@ -232,7 +244,7 @@ class ScrewEnv(gym.Env):
         self.gap_steps.fill(0)
         if self.scene == "primitive":
             self.palm_proximity_steps.fill(0)
-        return self.observation(), {"max_coupling_residual_m": max_residual}
+        return self.observation(), {"phase_deg": self.phase_deg, "max_coupling_residual_m": max_residual}
 
     def self_contacts(self):
         hits = np.zeros(len(PAIR_NAMES), dtype=bool)
