@@ -1,11 +1,3 @@
-# /// script
-# requires-python = ">=3.12,<3.13"
-# dependencies = [
-#   "mjlab==1.3.0", "mujoco==3.8.0", "mujoco-warp==3.8.1",
-#   "warp-lang==1.12.1", "mjviser==0.0.11", "torch==2.15.0", "scipy",
-#   "gymnasium>=1.4.0",
-# ]
-# ///
 """Clockwise screw rotation. Run with uv run src/screw_mjlab.py train or play."""
 
 import argparse

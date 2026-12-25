@@ -22,14 +22,14 @@ python -m src.replay_screw --scene primitive --model-path runs/screw_primitive/p
 
 ## 环境配置（uv）
 
-项目使用 [uv](https://docs.astral.sh/uv/) 管理 Python 3.12 与依赖，`pyproject.toml` 和 `uv.lock` 是环境来源。例外是 `src/screw_mjlab.py`：它通过脚本顶部的 PEP 723 内联依赖创建独立的脚本环境（见下文 `mjlab 旋拧训练`）。
+项目使用 [uv](https://docs.astral.sh/uv/) 管理 Python 3.12 与依赖，`pyproject.toml` 和 `uv.lock` 是唯一环境来源。
 
 ```powershell
 uv sync
 uv run python -m src.validate_screw
 ```
 
-`uv sync` 会在仓库内创建 `.venv`，并按 `uv.lock` 安装 `mujoco`、`gymnasium`、`stable-baselines3`、`torch`（CPU 版）和 `numpy`。本机没有 Python 3.12 时 uv 会自动下载。
+`uv sync` 会在仓库内创建 `.venv`，并按 `uv.lock` 安装 `mujoco==3.8.0`、`mujoco-warp==3.8.1`、`mjlab==1.3.0`、`warp-lang==1.12.1`、`mjviser==0.0.11`、`gymnasium`、`scipy`、`torch` 和 `numpy`。本机没有 Python 3.12 时 uv 会自动下载。
 
 `uv run python -m ...` 无需预先激活虚拟环境。若已在 shell 中激活 `.venv`，也可以直接使用下文原有的 `python -m ...` 命令。
 
@@ -60,7 +60,6 @@ uv.lock
 在仓库根目录运行以下命令。训练入口会先复查重力、正反转和指尖加载。
 
 ```powershell
-python -m pip install mujoco stable-baselines3
 python -m src.validate_screw
 python -m src.screw --steps 200000 --seed 0
 python -m src.screw --observation-mode relative --steps 200000 --seed 0 --output runs/screw_position_relative_seed0
@@ -82,14 +81,12 @@ python -m src.screw --curriculum --steps 200000 --max-episode-steps 800 --seed 0
 
 ## mjlab 旋拧训练
 
-`src/screw_mjlab.py` 使用顶部 PEP 723 内联依赖创建独立的脚本环境（其中 `mjlab==1.3.0` 与 `warp-lang==1.12.1` 配套；若 `warp-lang` 升到 1.13 及以上，`mjlab 1.3.0` 会因缺少 `warp.context` 而报错）。请用 `uv run src/screw_mjlab.py ...` 调用，不要使用会走项目 `.venv` 的 `uv run python src/screw_mjlab.py ...`。
-
 ```powershell
 uv run src/screw_mjlab.py train --num-envs 1024 --rollout-length 32 --iterations 1000 --seed 0 --output runs/screw_mjlab --save-interval 100 --reward-mode relational --curriculum
 uv run src/screw_mjlab.py play --checkpoint runs/screw_mjlab/<run>/model_<iter>.pt
 ```
 
-首次运行会自动构建脚本环境并下载依赖。`play` 如需无窗口回放可加 `--headless`。
+依赖由 `uv sync` 统一安装。`play` 如需无窗口回放可加 `--headless`。
 
 ### 持续自碰撞终止
 
