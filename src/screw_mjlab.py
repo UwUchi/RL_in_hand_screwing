@@ -329,7 +329,8 @@ def timeout(env):
 
 def rotation(env):
     s = screw(env)
-    return ((s.previous - env.sim.data.qpos[:, s.hinge]) / math.radians(30)).clamp_max(0.008)
+    rotation_speed_saturation = 18.0
+    return ((s.previous - env.sim.data.qpos[:, s.hinge]) / math.radians(30)).clamp_max(rotation_speed_saturation * env.step_dt / 30.0)
 
 
 def support_error(env):
@@ -449,7 +450,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("train", "play"))
     parser.add_argument("--num-envs", type=int)
-    parser.add_argument("--rollout-length", type=int, default=64)
+    parser.add_argument("--rollout-length", type=int, default=32)
     parser.add_argument("--iterations", type=int, default=1000, help="Additional PPO iterations")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")

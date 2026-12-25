@@ -21,7 +21,7 @@ uv run python -m src.validate_screw
 uv run src/screw_mjlab.py train --reward-mode relational --curriculum --output runs/screw_mjlab
 ```
 
-新训练默认使用 1,024 个并行环境，每轮每环境采样 64 步，共训练 1,000 轮。可用 `--num-envs`、`--rollout-length`、`--iterations`、`--seed` 和 `--device` 调整。检测到 CUDA 时默认用 `cuda:0`，否则选用 `cpu`。
+新训练默认使用 1,024 个并行环境，每轮每环境采样 32 步，共训练 1,000 轮。可用 `--num-envs`、`--rollout-length`、`--iterations`、`--seed` 和 `--device` 调整。检测到 CUDA 时默认用 `cuda:0`，否则选用 `cpu`。
 
 TensorBoard 日志和 `model_<迭代编号>.pt` 检查点直接写入 `--output` 指定的目录。训练每 50 轮保存一次，并在结束时保存最后一轮的检查点。续训时，`--iterations` 指定追加的迭代数，默认继承检查点中的任务设置和课程进度。
 
@@ -91,5 +91,4 @@ uv run python -m src.validate_screw --scene primitive --grasp-pose optimized
 | [assets/MJCF/](assets/MJCF/)、[assets/meshes/](assets/meshes/) | 机器人、旋拧场景和网格资源 |
 | [docs/](docs/) | 物理环境、决策过程、奖励、训练和评估等项目文档 |
 | [pyproject.toml](pyproject.toml)、[uv.lock](uv.lock)、[.python-version](.python-version) | Python 版本与依赖配置 |
-
-`runs/` 存放本地生成的训练日志和检查点。
+| [runs/](runs/) | 存放本地生成的训练日志和检查点 |
