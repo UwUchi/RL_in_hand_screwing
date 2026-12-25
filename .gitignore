@@ -1,7 +1,8 @@
 Ref/
 *.step
-runs/
+runs/*
 __pycache__/
 .venv/
 plan/
 tests/
+!.keep
