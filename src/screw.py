@@ -1,15 +1,11 @@
 """MuJoCo environment and PPO entry point for clockwise screw rotation."""
 
-import argparse
-import csv
-from collections import deque
 from math import ceil
 from pathlib import Path
 
 import gymnasium as gym
 import mujoco
 import numpy as np
-from stable_baselines3.common.callbacks import BaseCallback
 
 
 if __package__:
@@ -28,7 +24,7 @@ INITIAL_PHASE_LIMIT = np.deg2rad(15.0)
 # RL env
 MIN_EPISODE_STEPS = 1900
 EPISODE_STEPS_REFERENCE_GOAL_DEG = 60.0
-CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 360)
+CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 260, 360)
 CURRICULUM_MIN_STEPS = 5120
 CURRICULUM_WINDOW = 30
 CURRICULUM_MIN_SUCCESSES = 24
@@ -37,7 +33,6 @@ POSITION_INCREMENT = 0.05  # rad per control step
 POSITION_KP = 4.0
 POSITION_KD = 0.10
 ## observation space
-OBSERVATION_MODES = ("base", "relative") # the available observation modes
 TIP_POSITION_SCALE = 0.05  # m
 TIP_FORCE_SCALE = 3.0  # N
 
@@ -56,16 +51,13 @@ REWARD_MODES = ("base", "relational")
 class ScrewEnv(gym.Env):
     """Hold the arm at the pregrasp pose and control nine finger joints."""
 
-    def __init__(self, observation_mode="base", goal_deg=FULL_TURN_DEG,
+    def __init__(self, goal_deg=FULL_TURN_DEG,
                  *, max_episode_steps=None, reward_mode="base", scene="mesh", grasp_pose="default"):
         super().__init__()
-        if observation_mode not in OBSERVATION_MODES:
-            raise ValueError(f"Unknown observation mode: {observation_mode}")
         if reward_mode not in REWARD_MODES:
             raise ValueError(f"Unknown reward mode: {reward_mode}")
         if max_episode_steps is not None and max_episode_steps <= 0:
             raise ValueError("The episode step limit must be positive.")
-        self.observation_mode = observation_mode
         self.reward_mode = reward_mode
         self.scene = scene
         self._fixed_max_episode_steps = max_episode_steps
@@ -116,8 +108,6 @@ class ScrewEnv(gym.Env):
         self.torque_limit = self.finger_torque_limits[1]
         self.action_space = gym.spaces.Box(-1.0, 1.0, shape=(9,), dtype=np.float32)
         size = model.nq + model.nv + len(self.tips) + len(self.fingers)
-        if self.observation_mode == "relative":
-            size += 4 * len(self.tips) + 2
         self.observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(size,), dtype=np.float32)
         self.tip_jacobian = np.zeros((3, model.nv))
 
@@ -213,24 +203,9 @@ class ScrewEnv(gym.Env):
     def observation(self):
         data = self.data
         features = [
-            self.data.qpos, self.data.qvel, self.tip_contacts(),
-            self.data.ctrl[self.fingers] / self.torque_limit,
+            data.qpos, data.qvel, self.tip_contacts(),
+            data.ctrl[self.fingers] / self.torque_limit,
         ]
-        if self.observation_mode == "relative":
-            nut_rotation = data.xmat[self.nut_body].reshape(3, 3)
-            tip_offsets = data.geom_xpos[self.tips] - data.xpos[self.nut_body]
-            # Row vectors multiply the local-to-world rotation to enter the nut frame.
-            local_tips = tip_offsets @ nut_rotation
-            turn = self.start_angle - data.qpos[self.hinge]
-            travel = self.start_slide - data.qpos[self.slide]
-            features.extend((
-                local_tips.ravel() / TIP_POSITION_SCALE,
-                self.tip_normal_forces() / TIP_FORCE_SCALE,
-                [
-                    (self.goal_rad - turn) / self.goal_rad,
-                    (self.expected_travel - travel) / self.expected_travel,
-                ],
-            ))
         return np.concatenate(features).astype(np.float32)
 
     def _select_grasp(self, pose):
@@ -409,183 +384,3 @@ class ScrewEnv(gym.Env):
         truncated = self.steps >= self.max_episode_steps and not terminated
         info.update(max_episode_steps=self.max_episode_steps, truncated=truncated)
         return self.observation(), float(reward), terminated, truncated, info
-
-
-class ScrewCurriculum(gym.Wrapper):
-    """Promote the target after a qualifying window of completed episodes."""
-
-    def __init__(self, env, start_goal_deg=CURRICULUM_GOALS[0]):
-        super().__init__(env)
-        self.stage_index = CURRICULUM_GOALS.index(start_goal_deg)
-        self.env.set_goal_degrees(CURRICULUM_GOALS[self.stage_index])
-        self.recent_successes = deque(maxlen=CURRICULUM_WINDOW)
-        self.mastered_goals = []
-        self.stage_stats = {
-            goal: {"goal_deg": goal, "steps": 0, "episodes": 0, "successes": 0,
-                   "anomalies": 0, "mastered": False}
-            for goal in CURRICULUM_GOALS
-        }
-
-    def step(self, action):
-        observation, reward, terminated, truncated, info = self.env.step(action)
-        goal = self.env.goal_deg
-        info["goal_deg"] = goal
-        stage = self.stage_stats[goal]
-        stage["steps"] += 1
-        if terminated or truncated:
-            success = info["is_success"]
-            stage["episodes"] += 1
-            stage["successes"] += success
-            stage["anomalies"] += info["simulation_anomaly"]
-            self.recent_successes.append(success)
-            if (
-                not stage["mastered"]
-                and stage["steps"] >= CURRICULUM_MIN_STEPS
-                and len(self.recent_successes) == CURRICULUM_WINDOW
-                and sum(self.recent_successes) >= CURRICULUM_MIN_SUCCESSES
-            ):
-                stage["mastered"] = True
-                self.mastered_goals.append(goal)
-                print(f"Mastered {goal:g} degrees after {stage['steps']} stage steps.", flush=True)
-                if self.stage_index + 1 < len(CURRICULUM_GOALS):
-                    self.stage_index += 1
-                    self.env.set_goal_degrees(CURRICULUM_GOALS[self.stage_index])
-                    self.recent_successes.clear()
-        return observation, reward, terminated, truncated, info
-
-    def pop_mastered_goals(self):
-        goals, self.mastered_goals = self.mastered_goals, []
-        return goals
-
-    def save_stage_stats(self, path):
-        with path.open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=tuple(self.stage_stats[CURRICULUM_GOALS[0]]))
-            writer.writeheader()
-            writer.writerows(self.stage_stats.values())
-
-
-class SaveMasteredStage(BaseCallback):
-    """Write one policy snapshot per newly mastered curriculum stage."""
-
-    def __init__(self, curriculum, directory):
-        super().__init__()
-        self.curriculum = curriculum
-        self.directory = directory
-
-    def _flush(self):
-        for goal in self.curriculum.pop_mastered_goals():
-            self.directory.mkdir(parents=True, exist_ok=True)
-            path = self.directory / f"ppo_screw_stage_{goal:g}deg"
-            self.model.save(path)
-            print(f"Saved {goal:g} degree stage policy to {path}.zip", flush=True)
-
-    def _on_step(self):
-        self._flush()
-        return True
-
-    def _on_training_end(self):
-        self._flush()
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scene", choices=SCENES, default="mesh")
-    parser.add_argument("--steps", type=int, default=200_000,
-                        help="Total environment steps used for training.")
-    parser.add_argument("--max-episode-steps", type=int,
-                        help="Fixed control steps per episode (default: scaled by goal angle).")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--observation-mode", choices=OBSERVATION_MODES, default="base")
-    parser.add_argument("--reward-mode", choices=REWARD_MODES, default="base")
-    parser.add_argument("--curriculum", action="store_true",
-                        help="Train progressively from 10 degrees to a full turn.")
-    parser.add_argument("--curriculum-start-deg", type=int, choices=CURRICULUM_GOALS,
-                        help="Start the curriculum at this stage with a fresh success window.")
-    parser.add_argument("--resume", type=Path,
-                        help="Continue from a saved PPO .zip file. Requires a new --output directory.")
-    parser.add_argument("--checkpoint-every", type=int,
-                        help="Save an intermediate model after this many additional environment steps.")
-    parser.add_argument("--output", type=Path,
-                        help="Defaults to runs/screw. Must be new if --resume is used.")
-    args = parser.parse_args()
-    if args.steps <= 0:
-        parser.error("--steps must be positive")
-    if args.max_episode_steps is not None and args.max_episode_steps <= 0:
-        parser.error("--max-episode-steps must be positive")
-    if args.curriculum_start_deg is not None and not args.curriculum:
-        parser.error("--curriculum-start-deg requires --curriculum")
-    if args.checkpoint_every is not None and args.checkpoint_every <= 0:
-        parser.error("--checkpoint-every must be positive")
-    if args.resume is not None:
-        if not args.resume.is_file():
-            parser.error(f"Checkpoint does not exist: {args.resume}")
-        if args.output is None or args.output.exists():
-            parser.error("--resume requires a new --output directory")
-
-    from stable_baselines3 import PPO
-    from stable_baselines3.common.callbacks import CallbackList, CheckpointCallback
-    from stable_baselines3.common.monitor import Monitor
-
-    from src.validate_screw import validate
-
-    validate(args.scene)
-    output = args.output if args.output is not None else Path("runs") / "screw"
-    output.mkdir(parents=True, exist_ok=args.resume is None)
-    metrics = ("is_success", "self_collision", "simulation_anomaly", "turn_rad", "travel_m", "max_coupling_residual_m")
-    screw = ScrewEnv(args.observation_mode, scene=args.scene,
-                     max_episode_steps=args.max_episode_steps, reward_mode=args.reward_mode)
-    start_goal_deg = args.curriculum_start_deg or CURRICULUM_GOALS[0]
-    curriculum = ScrewCurriculum(screw, start_goal_deg) if args.curriculum else None
-    if curriculum is not None:
-        metrics += ("goal_deg",)
-    if args.reward_mode == "relational":
-        metrics += ("contact_count", "episode_reward_support", "episode_reward_pose",
-                    "episode_reward_drive", "episode_reward_energy", "episode_reward_torque")
-    metrics += ("max_episode_steps", "truncated")
-    env = Monitor(curriculum if curriculum is not None else screw,
-                  str(output / "episodes"), info_keywords=metrics)
-    try:
-        if args.resume is not None:
-            agent = PPO.load(args.resume, env=env, seed=args.seed, device="cpu")
-            print(f"Resuming from {args.resume} at {agent.num_timesteps} timesteps.", flush=True)
-        else:
-            agent = PPO(
-                "MlpPolicy",
-                env,
-                seed=args.seed,
-                device="cpu",
-
-                gamma=0.999,
-                gae_lambda=0.98,
-
-                n_steps=2048,
-                batch_size=128,
-
-                policy_kwargs={
-                    "log_std_init": -0.5,
-                },
-                verbose=1,
-            )
-        checkpoint = None
-        if args.checkpoint_every is not None:
-            checkpoint = CheckpointCallback(
-                save_freq=args.checkpoint_every,
-                save_path=str(output / "checkpoints"),
-                name_prefix="ppo_screw",
-                verbose=2,
-            )
-        callbacks = [checkpoint] if checkpoint is not None else []
-        if curriculum is not None:
-            callbacks.append(SaveMasteredStage(curriculum, output / "curriculum_policies"))
-        agent.learn(total_timesteps=args.steps,
-                    callback=CallbackList(callbacks) if callbacks else None,
-                    reset_num_timesteps=args.resume is None, log_interval=4)
-        agent.save(output / "ppo_screw")
-        if curriculum is not None:
-            curriculum.save_stage_stats(output / "curriculum_stages.csv")
-    finally:
-        env.close()
-
-
-if __name__ == "__main__":
-    main()

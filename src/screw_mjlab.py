@@ -42,7 +42,7 @@ else:
     from self_collision import PAIR_NAMES, hand_geometry, update_timers
 
 SCENE = Path(__file__).resolve().parents[1] / "assets/MJCF/scene_screw_primitive.xml"
-GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 360)
+GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 260, 360)
 DT = 0.001
 DECIMATION = 10
 ARM = [f"joint{i}" for i in range(1, 8)]
@@ -526,7 +526,7 @@ def play_mujoco(args):
     else:
         from screw import ScrewEnv
 
-    with ScrewEnv(scene="primitive", grasp_pose=args.grasp_pose, observation_mode="base", reward_mode=args.reward_mode,
+    with ScrewEnv(scene="primitive", grasp_pose=args.grasp_pose, reward_mode=args.reward_mode,
                   goal_deg=args.goal_deg, max_episode_steps=args.max_episode_steps) as env:
         policy = cpu_policy(args, env)
         obs, _ = env.reset(seed=args.seed)
