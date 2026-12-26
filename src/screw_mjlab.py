@@ -448,7 +448,7 @@ def ppo_cfg(args):
         critic=RslRlModelCfg(hidden_dims=actor.hidden_dims, activation=actor.activation),
         algorithm=RslRlPpoAlgorithmCfg(
             gamma=0.99, lam=0.95, num_learning_epochs=5, num_mini_batches=batches,
-            learning_rate=3e-4, schedule="fixed", entropy_coef=0.0, max_grad_norm=0.5,
+            learning_rate=1e-3, schedule="fixed", entropy_coef=0.005, max_grad_norm=0.5,
             value_loss_coef=0.5, use_clipped_value_loss=False, clip_param=0.2,
             normalize_advantage_per_mini_batch=True,
         ),
