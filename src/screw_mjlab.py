@@ -397,8 +397,8 @@ def env_cfg(args):
     }
     if relational:
         metrics["power"] = MetricsTermCfg(func=power, per_substep=True)
-        rewards["support"] = RewardTermCfg(func=support_error, weight=-0.0004)
-        rewards["pose"] = RewardTermCfg(func=pose_error, weight=-3e-5)
+        rewards["support"] = RewardTermCfg(func=support_error, weight=-0.0008)
+        rewards["pose"] = RewardTermCfg(func=pose_error, weight=-6e-5)
         rewards["energy"] = RewardTermCfg(func=lambda env: screw(env).energy, weight=-0.1)
 
     limit = args.max_episode_steps or math.ceil(1900 * max(1, args.goal_deg / 60))
@@ -597,8 +597,8 @@ def play_mujoco(args):
             if viewer is not None:
                 viewer.cam.lookat[:] = env.data.xpos[env.nut_body]
                 viewer.cam.distance = 0.42
-                viewer.cam.azimuth = -100
-                viewer.cam.elevation = -30
+                viewer.cam.azimuth = -70
+                viewer.cam.elevation = -10
             started = last_frame = time.perf_counter()
             while viewer is None or viewer.is_running():
                 action = policy(torch.from_numpy(obs).unsqueeze(0))[0].numpy()
