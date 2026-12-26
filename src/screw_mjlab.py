@@ -27,12 +27,14 @@ from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.viewer import ViewerConfig
 
 if __package__:
+    from . import finger_control as control
     from .grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
     from .self_collision import (
         PAIR_NAMES, PALM_PROXIMITY_METERS, hand_geometry, palm_box_geom, tips_near_palm,
         update_palm_proximity, update_timers,
     )
 else:
+    import finger_control as control
     from grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
     from self_collision import (
         PAIR_NAMES, PALM_PROXIMITY_METERS, hand_geometry, palm_box_geom, tips_near_palm,
@@ -135,12 +137,13 @@ class ScrewAction(ActionTerm):
         self.arm_targets = self.ctrl0[:, self.arm]
         self.pose = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
         self.preload_pose = torch.empty_like(self.pose)
-        self.blend = -math.expm1(-DT / 0.05)
+        self.blend = control.blend(DT, control.TORQUE_TAU)
 
         self._raw = torch.zeros(self.num_envs, 9, device=self.device)
         self.target = torch.zeros_like(self._raw)
         self.start_pos = torch.zeros_like(self._raw)
-        self.offset = torch.zeros_like(self._raw)
+        self.grip_torque = torch.zeros_like(self._raw)
+        self.grip_scale = torch.ones(self.num_envs, 3, device=self.device)
         self.start_angle = torch.zeros(self.num_envs, device=self.device)
         self.previous = torch.zeros_like(self.start_angle)
         self.energy = torch.zeros_like(self.start_angle)
@@ -261,7 +264,13 @@ class ScrewAction(ActionTerm):
             getattr(d, name)[ids] = getattr(self.preload.data, name)[batch]
         self.start_angle[ids] = d.qpos[ids, self.hinge]
         self.start_pos[ids] = d.qpos[ids[:, None], self.finger_pos]
-        self.offset[ids] = d.ctrl[ids[:, None], self.fingers] + 0.1 * d.qvel[ids[:, None], self.finger_dof]
+        # The active simulation has not run forward for the reset states yet.
+        settled = self.preload.data
+        self.grip_torque[ids] = control.grip_torque(
+            settled.ctrl[batch, self.fingers], settled.qvel[batch, self.finger_dof],
+            settled.qfrc_bias[batch, self.finger_dof],
+        )
+        self.grip_scale[ids] = 1
         self._raw[ids] = 0
         self.contact_steps[ids] = 0
         self.gap_steps[ids] = 0
@@ -273,7 +282,13 @@ class ScrewAction(ActionTerm):
         self._raw.copy_(actions)
         d = self._env.sim.data
         self.previous.copy_(d.qpos[:, self.hinge])
-        self.target = (d.qpos[:, self.finger_pos] + 0.05 * actions.clamp(-1, 1)).clamp(*self.limits)
+        self.target = (
+            d.qpos[:, self.finger_pos] + control.POSITION_INCREMENT * actions.clamp(-1, 1)
+        ).clamp(*self.limits)
+        self.grip_scale = control.update_grip(
+            self.grip_scale, self.contacts(self._env.sim), self._env.step_dt,
+        )
+        self.grip = self.grip_torque * self.grip_scale.repeat_interleave(3, dim=1)
         self.energy.zero_()
         if self.cfg.curriculum:
             current = self.stage_angles.gather(0, self.stage.view(1))
@@ -284,8 +299,10 @@ class ScrewAction(ActionTerm):
         sim.forward()
         d = sim.data
         self.hold_arm(d, self.pose)
-        torque = self.offset + 4 * (self.target - d.qpos[:, self.finger_pos])
-        torque -= 0.1 * d.qvel[:, self.finger_dof]
+        torque = control.target_torque(
+            d.qfrc_bias[:, self.finger_dof], self.grip, self.target,
+            d.qpos[:, self.finger_pos], d.qvel[:, self.finger_dof],
+        )
         ctrl = d.ctrl[:, self.fingers]
         d.ctrl[:, self.fingers] = torch.lerp(ctrl, torque.clamp(*self.torque_range), self.blend)
 

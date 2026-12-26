@@ -9,12 +9,14 @@ import numpy as np
 
 
 if __package__:
+    from . import finger_control as control
     from .grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
     from .self_collision import (
         PAIR_NAMES, PALM_PROXIMITY_METERS, hand_geometry, palm_box_geom, tips_near_palm,
         update_palm_proximity, update_timers,
     )
 else:
+    import finger_control as control
     from grasp_poses import GRASP_KEYS, MAX_RETRIES, RANDOM_POSES
     from self_collision import (
         PAIR_NAMES, PALM_PROXIMITY_METERS, hand_geometry, palm_box_geom, tips_near_palm,
@@ -33,10 +35,6 @@ CURRICULUM_GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150,
 CURRICULUM_MIN_STEPS = 5120
 CURRICULUM_WINDOW = 30
 CURRICULUM_MIN_SUCCESSES = 24
-## action space
-POSITION_INCREMENT = 0.05  # rad per control step
-POSITION_KP = 4.0
-POSITION_KD = 0.10
 ## observation space
 TIP_POSITION_SCALE = 0.05  # m
 TIP_FORCE_SCALE = 3.0  # N
@@ -237,7 +235,10 @@ class ScrewEnv(gym.Env):
         self.start_slide = float(data.qpos[self.slide])
         self.start_finger_position = data.qpos[self.finger_qpos].copy()
         self.preload_torque = data.ctrl[self.fingers].copy()
-        self.position_torque_offset = self.preload_torque + POSITION_KD * data.qvel[self.finger_dofs]
+        self.grip_torque = control.grip_torque(
+            self.preload_torque, data.qvel[self.finger_dofs], data.qfrc_bias[self.finger_dofs],
+        )
+        self.grip_scale = np.ones(len(self.tips))
         self.max_residual = max_residual
         self.steps = 0
         self.contact_steps.fill(0)
@@ -258,21 +259,24 @@ class ScrewEnv(gym.Env):
         model, data = self.model, self.data
         action = np.clip(action, -1.0, 1.0)
         target_position = np.clip(
-            data.qpos[self.finger_qpos] + POSITION_INCREMENT * action,
+            data.qpos[self.finger_qpos] + control.POSITION_INCREMENT * action,
             *self.finger_position_limits,
         )
         warning_counts = data.warning.number.copy()
-        # Smooth abrupt torque changes at first contact (50 ms time constant).
-        blend = -np.expm1(-model.opt.timestep / 0.05)
-        nonfinite_steps = residual_exceedances = 0
         physics_substeps = 10
+        step_dt = physics_substeps * model.opt.timestep
+        self.grip_scale = control.update_grip(self.grip_scale, self.tip_contacts(), step_dt)
+        grip = self.grip_torque * self.grip_scale.repeat(3)
+        blend = control.blend(model.opt.timestep, control.TORQUE_TAU)
+        nonfinite_steps = residual_exceedances = 0
         for _ in range(physics_substeps):
             mujoco.mj_forward(model, data)
             self.hold_arm()
             torque = np.clip(
-                self.position_torque_offset
-                + POSITION_KP * (target_position - data.qpos[self.finger_qpos])
-                - POSITION_KD * data.qvel[self.finger_dofs],
+                control.target_torque(
+                    data.qfrc_bias[self.finger_dofs], grip, target_position,
+                    data.qpos[self.finger_qpos], data.qvel[self.finger_dofs],
+                ),
                 *self.finger_torque_limits,
             )
             data.ctrl[self.fingers] += blend * (torque - data.ctrl[self.fingers])
@@ -285,7 +289,6 @@ class ScrewEnv(gym.Env):
             residual_exceedances += int(residual > RESIDUAL_LIMIT)
 
         # Sample the last physics substep, as in mjlab's termination manager.
-        step_dt = physics_substeps * model.opt.timestep
         triggered = update_timers(self.contact_steps, self.gap_steps, self.self_contacts(), step_dt)
         if self.scene == "primitive":
             near_palm = tips_near_palm(
