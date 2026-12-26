@@ -45,6 +45,7 @@ SCENE = Path(__file__).resolve().parents[1] / "assets/MJCF/scene_screw_primitive
 GOALS = (10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 150, 170, 190, 260, 360)
 DT = 0.001
 DECIMATION = 10
+MAX_STD = 1.0
 ARM = [f"joint{i}" for i in range(1, 8)]
 FINGERS = [f"joint_{i}_0" for i in range(9)]
 
@@ -458,6 +459,17 @@ def ppo_cfg(args):
 class ScrewRunner(MjlabOnPolicyRunner):
     """Include the shared curriculum in every periodic and final checkpoint."""
 
+    def limit_action_std(self):
+        log_std = self.alg.actor.distribution.log_std_param
+
+        @torch.no_grad()
+        def clamp_std():
+            log_std.clamp_(max=math.log(MAX_STD))
+
+        # Bound restored parameters before sampling and after every PPO minibatch.
+        clamp_std()
+        self.alg.optimizer.register_step_post_hook(lambda *_: clamp_std())
+
     def save(self, path, infos=None):
         s = screw(self.env.unwrapped)
         task = dict(goal_deg=s.stages[s.stage].item(), curriculum=s.cfg.curriculum,
@@ -650,6 +662,7 @@ def main():
                 s.stage_steps.copy_(task["stage_steps"])
                 s.recent = task["recent"].to(env.device)
         if train:
+            runner.limit_action_std()
             runner.learn(num_learning_iterations=args.iterations)
             return
 
