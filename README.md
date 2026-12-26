@@ -92,7 +92,3 @@ uv run python -m src.validate_screw --scene primitive --grasp-pose optimized
 | [docs/](docs/) | 物理环境、决策过程、奖励、训练和评估等项目文档 |
 | [pyproject.toml](pyproject.toml)、[uv.lock](uv.lock)、[.python-version](.python-version) | Python 版本与依赖配置 |
 | [runs/](runs/) | 存放本地生成的训练日志和检查点 |
-
-## 实验
-
-[初始相位随机化消融实验](docs/实验.md)给出两组课程训练和配对测试方案。用 `uv run python -m src.phase_ablation --dry-run` 预览命令。[训练过程](docs/训练过程.md)介绍 PPO 采样与策略更新，[策略评估](docs/策略评估.md)说明训练曲线、相位扫描和指标统计。

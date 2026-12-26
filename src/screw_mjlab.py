@@ -597,8 +597,8 @@ def play_mujoco(args):
             if viewer is not None:
                 viewer.cam.lookat[:] = env.data.xpos[env.nut_body]
                 viewer.cam.distance = 0.42
-                viewer.cam.azimuth = -130
-                viewer.cam.elevation = -20
+                viewer.cam.azimuth = -100
+                viewer.cam.elevation = -30
             started = last_frame = time.perf_counter()
             while viewer is None or viewer.is_running():
                 action = policy(torch.from_numpy(obs).unsqueeze(0))[0].numpy()
