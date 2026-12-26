@@ -7,3 +7,4 @@ plan/
 tests/
 !.keep
 REPORT.md
+remote_runs/
